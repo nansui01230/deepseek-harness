@@ -23,16 +23,21 @@
 # (`gh actions-lock`), and the `github-actions` Dependabot ecosystem in
 # `.github/dependabot.yml` keeps those pins current.
 #
-# Two extra jobs build Linux web-server bundles (not desktop installers):
-# `single-exe` runs the repository's own Python SDK runtime builder
-# (`scripts/build-exe-for-python-sdk.ts`) for `node24-linux-x64` and bundles the
-# executable with its required `-rg` sidecar; `node-tarball` deploys the
-# `@deepseek-ai/dsh` production closure and vendors the Node runtime pinned by
-# `scripts/primary-runtime/lock.json`. The `server_bundles` switch selects them;
-# a `develop` push builds both.
-# The node-tarball job additionally builds a web-server container image
+# Two further jobs build web-server bundles (not desktop installers) for Linux,
+# Windows x64, and macOS arm64 on each target's native runner: `single-exe` runs
+# the repository's own Python SDK runtime builder
+# (`scripts/build-exe-for-python-sdk.ts`) and bundles the executable with its
+# required sidecars; `node-tarball` deploys the `@deepseek-ai/dsh` production
+# closure and vendors the Node runtime pinned by
+# `scripts/primary-runtime/lock.json` for that platform. `server_bundles` selects
+# the routes, `server_platforms` selects the platforms, and `build_desktop`
+# toggles the installers; a `develop` push builds the desktop installers and the
+# Linux server pair only. The server jobs run their steps in bash on every
+# platform (the upstream single-exe workflow installs under bash on Windows too),
+# with native PowerShell only for the registry Developer-Mode step. The Linux
+# `node-tarball` leg additionally builds a web-server container image
 # (`deploy/container/Dockerfile`) from that bundle and pushes it to GHCR unless
-# `push_container` is false. The image follows the node-tarball route only.
+# `push_container` is false. The image follows the Linux node-tarball route only.
 name: Release Build · Unsigned · Desktop
 
 on:
@@ -63,13 +68,24 @@ on:
         default: https://update.invalid
         required: true
       server_bundles:
-        description: 'Linux web サーバー同梱物: single-exe=Node 内蔵単一実行ファイル、node-tarball=私有 Node 同梱の production closure、both=両方、skip= desktop のみ'
+        description: 'web サーバー同梱物: single-exe=Node 内蔵単一実行ファイル、node-tarball=私有 Node 同梱の production closure、both=両方、skip= desktop のみ'
         type: choice
         options: [both, single-exe, node-tarball, skip]
         default: both
         required: true
+      server_platforms:
+        description: 'web サーバー同梱物の対象: all=linux+windows+macos、linux/windows/macos=単一。develop push はこの既定値に関係なく linux のみビルドする'
+        type: choice
+        options: [all, linux, windows, macos]
+        default: all
+        required: true
+      build_desktop:
+        description: 'desktop インストーラ (Windows NSIS / macOS DMG) をビルドするか (false=web サーバー同梱物のみ。署名不要な web サーバー版で足りる場合にランナー時間を節約する)'
+        type: boolean
+        default: true
+        required: true
       push_container:
-        description: 'node-tarball ジョブがビルドする web サーバー image を GHCR へ push するか (false=ビルドのみで push しない)'
+        description: 'node-tarball ジョブ (linux レグ) がビルドする web サーバー image を GHCR へ push するか (false=ビルドのみで push しない)'
         type: boolean
         default: true
         required: true
@@ -91,6 +107,7 @@ env:
 jobs:
   windows-x64:
     name: unsigned / windows-x64
+    if: ${{ inputs.build_desktop || github.event_name == 'push' }}
     runs-on: windows-latest
     timeout-minutes: 240
     defaults:
@@ -201,6 +218,7 @@ jobs:
 
   mac-arm64:
     name: unsigned / mac-arm64
+    if: ${{ inputs.build_desktop || github.event_name == 'push' }}
     # macos-latest is an Apple Silicon image; the target command rejects any
     # other host architecture.
     runs-on: macos-latest
@@ -273,14 +291,33 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-  linux-x64-server-single-exe:
-    name: server bundle / linux-x64 / single-exe
-    if: ${{ (inputs.server_bundles || 'both') != 'skip' && (inputs.server_bundles || 'both') != 'node-tarball' }}
-    runs-on: ubuntu-latest
+  server-single-exe:
+    name: server bundle / ${{ matrix.platform_id }} / single-exe
+    if: >-
+      ${{ (inputs.server_bundles || 'both') != 'skip'
+        && (inputs.server_bundles || 'both') != 'node-tarball'
+        && contains(fromJSON(format('["{0}","all"]', inputs.server_platforms || 'linux')), matrix.os) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
     defaults:
       run:
         shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-latest
+            platform_id: linux-x64
+            pkg_target: node24-linux-x64
+          - os: windows
+            runner: windows-latest
+            platform_id: win-x64
+            pkg_target: node24-win-x64
+          - os: macos
+            runner: macos-latest
+            platform_id: macos-arm64
+            pkg_target: node24-macos-arm64
     env:
       # The web profile's frontend assets are part of the executable payload.
       DSH_BUILD_CLIENT_PROFILE: official
@@ -289,6 +326,12 @@ jobs:
         with:
           persist-credentials: false
           clean: true
+      - name: Enable Developer Mode (symlink support)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: >-
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
       - uses: pnpm/action-setup@v6.1.1
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
@@ -307,7 +350,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-exe-
       - name: Install (immutable)
+        # The upstream single-exe workflow installs under bash on Windows too;
+        # node-gyp resolves native addons for the host platform.
         run: pnpm install --frozen-lockfile
+      # A miss is saved right after installation so a later build failure
+      # still leaves the dependency store warm for the next run.
       - uses: actions/cache/save@v6.1.0
         if: steps.pnpm-cache.outputs.cache-hit != 'true'
         with:
@@ -318,18 +365,20 @@ jobs:
         id: pkg-cache
         with:
           path: ~/.pkg-cache
-          key: pkg-fetch-node24-linux-x64-${{ hashFiles('pnpm-lock.yaml') }}
+          key: pkg-fetch-${{ matrix.pkg_target }}-${{ hashFiles('pnpm-lock.yaml') }}
           restore-keys: |
-            pkg-fetch-node24-linux-x64-
+            pkg-fetch-${{ matrix.pkg_target }}-
       - name: Resolve bundle version
         id: version
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
       - name: Build single-exe runtime
         # The repository pipeline owns closure verification, `build:artifacts`,
         # deploy, and `pkg --sea`, matching the upstream Python SDK runtime leg.
-        # It stages node-pty's target prebuild instead of the upstream wheel's
-        # manylinux 2.28 rebuild, so the bundle keeps Node 24's glibc 2.28 floor.
-        run: pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64 --build-artifacts
+        # The builder requires each target on its native host, so every matrix
+        # leg runs on that platform's image; node-pty is staged from the host
+        # install's target prebuild/build instead of the upstream wheel's
+        # manylinux rebuild.
+        run: pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=${{ matrix.pkg_target }} --build-artifacts
       - uses: actions/cache/save@v6.1.0
         if: steps.pkg-cache.outputs.cache-hit != 'true'
         with:
@@ -338,38 +387,71 @@ jobs:
       - name: Stage and smoke server bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform_id }}
+          OS_TAG: ${{ matrix.os }}
         run: |
           set -euo pipefail
-          exe="dist-exe/deepseek-harness-sdk-runtime-linux-x64"
-          [ -x "$exe" ] || { echo "::error::$exe missing after the single-exe build"; exit 1; }
-          [ -x "$exe-rg" ] || { echo "::error::$exe-rg ripgrep sidecar missing"; exit 1; }
+          base="dist-exe/deepseek-harness-sdk-runtime-$PLATFORM"
+          if [ "$OS_TAG" = 'windows' ]; then
+            exe="$base.exe"
+            sidecars=("$base-rg.exe")
+          else
+            exe="$base"
+            sidecars=("$exe-rg")
+            if [ "$PLATFORM" = 'macos-arm64' ]; then
+              sidecars+=("$exe-spawn-helper")
+            fi
+          fi
+          [ -f "$exe" ] || { echo "::error::$exe missing after the single-exe build"; exit 1; }
+          for sidecar in "${sidecars[@]}"; do
+            [ -f "$sidecar" ] || { echo "::error::$sidecar sidecar missing"; exit 1; }
+          done
           "$exe" --help >/dev/null
-          stage="dsh-server-single-exe-linux-x64-$VERSION"
+          stage="dsh-server-single-exe-$PLATFORM-$VERSION"
           mkdir -p "$stage"
-          cp "$exe" "$exe-rg" "$stage/"
-          cp -r dist-exe/linux-x64 "$stage/linux-x64"
+          cp "$exe" "${sidecars[@]}" "$stage/"
+          cp -r "dist-exe/$PLATFORM" "$stage/$PLATFORM"
           tar -czf "$stage.tar.gz" "$stage"
       - name: Retain server bundle
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: linux-x64-server-single-exe-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dsh-server-single-exe-linux-x64-${{ steps.version.outputs.version }}.tar.gz
+          name: dsh-server-single-exe-${{ matrix.platform_id }}-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dsh-server-single-exe-${{ matrix.platform_id }}-${{ steps.version.outputs.version }}.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
 
-  linux-x64-server-node-bundle:
-    name: server bundle / linux-x64 / node-tarball
-    if: ${{ (inputs.server_bundles || 'both') != 'skip' && (inputs.server_bundles || 'both') != 'single-exe' }}
-    runs-on: ubuntu-latest
+  server-node-bundle:
+    name: server bundle / ${{ matrix.platform_id }} / node-tarball
+    if: >-
+      ${{ (inputs.server_bundles || 'both') != 'skip'
+        && (inputs.server_bundles || 'both') != 'single-exe'
+        && contains(fromJSON(format('["{0}","all"]', inputs.server_platforms || 'linux')), matrix.os) }}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 150
-    permissions:
-      # packages: write lets this job push the web-server image to GHCR.
-      contents: read
-      packages: write
     defaults:
       run:
         shell: bash
+    permissions:
+      # packages: write lets the Linux leg push the web-server image to GHCR.
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: linux
+            runner: ubuntu-latest
+            platform_id: linux-x64
+            lock_target: linux-x64
+          - os: windows
+            runner: windows-latest
+            platform_id: win-x64
+            lock_target: win-x64
+          - os: macos
+            runner: macos-latest
+            platform_id: mac-arm64
+            lock_target: mac-arm64
     env:
       DSH_BUILD_CLIENT_PROFILE: official
       DSH_SKIP_CUA_HELPER_BUILD: '1'
@@ -378,6 +460,12 @@ jobs:
         with:
           persist-credentials: false
           clean: true
+      - name: Enable Developer Mode (symlink support)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: >-
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
       - uses: pnpm/action-setup@v6.1.1
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
@@ -412,6 +500,9 @@ jobs:
       - name: Deploy production CLI closure
         # Same deploy configuration as the Python runtime closure; the pnpmfile
         # keeps workspace build approvals valid for file:-recorded locals.
+        # The link check is exact on Linux/macOS; pnpm's Windows directory
+        # links are junctions that this find does not count, so the check is
+        # vacuous there while the launcher smoke still proves the closure.
         run: |
           set -euo pipefail
           rm -rf stage-server/app
@@ -427,18 +518,29 @@ jobs:
       - name: Stage the pinned Node runtime
         id: node-runtime
         # The archive name and SHA come from scripts/primary-runtime/lock.json,
-        # the same lock Desktop packaging verifies.
+        # the same lock Desktop packaging verifies. Windows uses the system
+        # bsdtar because the archive is a zip.
+        env:
+          LOCK_TARGET: ${{ matrix.lock_target }}
+          OS_TAG: ${{ matrix.os }}
         run: |
           set -euo pipefail
           lock=scripts/primary-runtime/lock.json
           node_version="$(jq -r '.nodeVersion' "$lock")"
+          node_sha="$(jq -r --arg t "$LOCK_TARGET" '.targets[$t].nodeSha256' "$lock")"
+          node_archive="$(jq -r --arg t "$LOCK_TARGET" '.targets[$t].nodeArchive' "$lock")"
+          [ "$node_sha" != 'null' ] && [ -n "$node_sha" ] || { echo "::error::$lock has no nodeSha256 for $LOCK_TARGET"; exit 1; }
+          [ "$node_archive" != 'null' ] && [ -n "$node_archive" ] || { echo "::error::$lock has no nodeArchive for $LOCK_TARGET"; exit 1; }
           echo "version=$node_version" >> "$GITHUB_OUTPUT"
-          node_sha="$(jq -r '.targets["linux-x64"].nodeSha256' "$lock")"
-          archive="node-v${node_version}-linux-x64.tar.gz"
+          archive="node-v${node_version}-${node_archive}"
           curl -fsSLO "https://nodejs.org/dist/v${node_version}/${archive}"
           echo "${node_sha}  ${archive}" | sha256sum -c -
           mkdir -p stage-server/node
-          tar -xzf "$archive" -C stage-server/node --strip-components=1
+          if [ "$OS_TAG" = 'windows' ]; then
+            /c/Windows/System32/tar.exe -xf "$archive" -C stage-server/node --strip-components=1
+          else
+            tar -xzf "$archive" -C stage-server/node --strip-components=1
+          fi
       - name: Stage pinned pnpm
         id: pnpm-pin
         # Plugin installation resolves pnpm through PATH, so the bundle ships
@@ -463,6 +565,7 @@ jobs:
           PNPM_VERSION: ${{ steps.pnpm-pin.outputs.version }}
           PNPM_SHA256: ${{ steps.pnpm-pin.outputs.sha256 }}
           PNPM_ENTRY: ${{ steps.pnpm-pin.outputs.entry }}
+          OS_TAG: ${{ matrix.os }}
         run: |
           set -euo pipefail
           mkdir -p stage-server/bin
@@ -482,23 +585,47 @@ jobs:
             "exec \"\$ROOT/node/bin/node\" \"\$ROOT/pnpm/$PNPM_ENTRY\" \"\$@\"" \
             > stage-server/bin/pnpm
           chmod 755 stage-server/bin/pnpm
+          if [ "$OS_TAG" = 'windows' ]; then
+            # Windows entry points: node.exe sits at node/ root in the win zip,
+            # and PATH joins bin/ plus node/ for the bundled pnpm and `node`.
+            printf '%s\r\n' \
+              '@echo off' \
+              'set "ROOT=%~dp0.."' \
+              'set "PATH=%ROOT%\bin;%ROOT%\node;%PATH%"' \
+              '"%ROOT%\node\node.exe" "%ROOT%\app\lib\bin.js" %*' \
+              'exit /b %ERRORLEVEL%' \
+              > stage-server/bin/dsh.cmd
+            printf '%s\r\n' \
+              '@echo off' \
+              'set "ROOT=%~dp0.."' \
+              "\"%ROOT%\node\node.exe\" \"%ROOT%\pnpm/${PNPM_ENTRY//\//\\}\" %*" \
+              'exit /b %ERRORLEVEL%' \
+              > stage-server/bin/pnpm.cmd
+          fi
           jq -c --arg dsh "$VERSION" --arg node "$NODE_VERSION" --arg pnpm "$PNPM_VERSION" --arg pnpm_sha "$PNPM_SHA256" \
             '{dsh: $dsh, node: $node, pnpm: {version: $pnpm, tarballSha256: $pnpm_sha}}' > stage-server/versions.json
       - name: Smoke launcher
         # Web startup needs credentials, so the smoke only proves the CLI and
         # the web profile's flag surface boot on the bundled runtime.
+        env:
+          OS_TAG: ${{ matrix.os }}
         run: |
-          stage-server/bin/dsh --help >/dev/null
-          stage-server/bin/dsh web --help >/dev/null
-          stage-server/bin/pnpm --version >/dev/null
+          set -euo pipefail
+          suffix=""
+          [ "$OS_TAG" = 'windows' ] && suffix=".cmd"
+          "stage-server/bin/dsh$suffix" --help >/dev/null
+          "stage-server/bin/dsh$suffix" web --help >/dev/null
+          "stage-server/bin/pnpm$suffix" --version >/dev/null
       - name: Pack bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          PLATFORM: ${{ matrix.platform_id }}
         run: |
           set -euo pipefail
-          mv stage-server "dsh-server-node-bundle-linux-x64-$VERSION"
-          tar -czf "dsh-server-node-bundle-linux-x64-$VERSION.tar.gz" "dsh-server-node-bundle-linux-x64-$VERSION"
+          mv stage-server "dsh-server-node-bundle-$PLATFORM-$VERSION"
+          tar -czf "dsh-server-node-bundle-$PLATFORM-$VERSION.tar.gz" "dsh-server-node-bundle-$PLATFORM-$VERSION"
       - name: Stage image context
+        if: matrix.os == 'linux'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
@@ -508,6 +635,7 @@ jobs:
           cp -r "dsh-server-node-bundle-linux-x64-$VERSION" docker-context/bundle
           chmod +x docker-context/entrypoint.sh
       - name: Build web server image
+        if: matrix.os == 'linux'
         id: image
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -526,7 +654,7 @@ jobs:
             echo "latest=$image:latest" >> "$GITHUB_OUTPUT"
           fi
       - name: Push web server image to GHCR
-        if: inputs.push_container
+        if: matrix.os == 'linux' && inputs.push_container
         env:
           IMAGE_PRIMARY: ${{ steps.image.outputs.primary }}
           IMAGE_LATEST: ${{ steps.image.outputs.latest }}
@@ -538,8 +666,8 @@ jobs:
       - name: Retain server bundle
         uses: actions/upload-artifact@v7.0.2
         with:
-          name: linux-x64-server-node-bundle-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: dsh-server-node-bundle-linux-x64-${{ steps.version.outputs.version }}.tar.gz
+          name: dsh-server-node-bundle-${{ matrix.platform_id }}-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dsh-server-node-bundle-${{ matrix.platform_id }}-${{ steps.version.outputs.version }}.tar.gz
           if-no-files-found: error
           compression-level: 0
           retention-days: 14

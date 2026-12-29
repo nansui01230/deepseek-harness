@@ -28,29 +28,30 @@ upstream のテストが古い既定値を固定していたため、fork の動
 - `packages/bundle/web-app/tests/product-analytics.spec.ts`: 書き換え。製品ペアが profile・env によらず既定で disabled であることを検証するマトリクスと、後層パッチで再有効化した場合のマウント・イベント送信・collector 到達（desktop は dispose ドレイン、web はペイロード内容）を検証する 2 構成にした。
 - `packages/session/session-telemetry-otel/tests/fixtures/telemetry.patch.yml`: e2e のフィクスチャが明示的に `mode: FEEDBACK_ONLY` を設定するようになった（shipped 既定が `DISABLED` のため、capture を検証するスモークは opt-in が必要）。
 
-## 4. Linux web サーバー同梱物ジョブ（変更）
+## 4. web サーバー同梱物ジョブ（Linux/Windows/macOS）（変更）
 
-`.github/workflows/release-build-unsigned.yml` に Linux web サーバー向けの同梱物を 2 本作るジョブを追加し、`workflow_dispatch` へ `server_bundles` 選択 input（`both` / `single-exe` / `node-tarball` / `skip`、既定 `both`）を加えた。`develop` push では既定値のまま両方が走る。追加した `uses:` は同ファイル既存のロック済み action だけで、新 action は加えていない。
+`.github/workflows/release-build-unsigned.yml` に web サーバー向け同梱物を 2 本作るジョブを追加し、Linux x64・Windows x64・macOS arm64 の 3 プラットフォームを各ネイティブランナーでビルドする matrix にした（desktop の Electron インストーラを使わない場合、win/mac も web サーバー版で足り、署名問題はダウンロード時の SmartScreen / Gatekeeper 警告に縮退する）。`workflow_dispatch` input は `server_bundles`（`both` / `single-exe` / `node-tarball` / `skip`、既定 `both`）、`server_platforms`（`all` / `linux` / `windows` / `macos`、dispatch 既定 `all`）、`build_desktop`（既定 true、false で desktop 2 ジョブを省略し web サーバー同梱物だけ作る）の 3 本。`develop` push は `server_bundles` 既定で両ルート、`server_platforms` は既定値に関係なく linux のみ（mac ランナー時間を push ごとに消費しない）。追加した `uses:` は同ファイル既存のロック済み action だけで、新 action は加えていない。server 2 ジョブの step は全プラットフォーム bash で走り（upstream `build-exe-for-python-sdk.yml` も windows ランナーで bash install を使う実積に従う）、reg 書き込みの Developer Mode step だけネイティブ pwsh。
 
-### single-exe（upstream の Python SDK ランタイム構築の再利用）
+### single-exe（upstream の Python SDK ランタイム構築の再利用、linux-x64 / win-x64 / macos-arm64）
 
-- `ubuntu-latest` で `pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64 --build-artifacts` を実行する。upstream `build-exe-for-python-sdk.yml` の linux-x64 レグと同呼び出しで、`DSH_BUILD_CLIENT_PROFILE=official` も同一。closure 検証・`build:artifacts`・deploy・`pkg --sea` はスクリプト側が持つ。
-- 成果物は `dist-exe/deepseek-harness-sdk-runtime-linux-x64`、必須サイドカーの `-rg`（ripgrep）、Python ブートストラップ用の任意ダウンロードマニフェスト `dist-exe/linux-x64/downloads.json` を tar.gz に固め、Actions artifact `linux-x64-server-single-exe-<version>-<run id>-<attempt>` に保持する。`<version>` はルートの product version。
-- サーバー運用: システム Node 不要。exe と `-rg` を同一ディレクトリに置き `DSH_HOME=<dir> ./deepseek-harness-sdk-runtime-linux-x64 web --host <具体アドレス>` で GUI を提供する。単独利用では `downloads.json` を無視してよい。
-- upstream の wheel は node-pty を manylinux 2.28 コンテナで再ビルドするが、本ジョブは行わず node-pty のターゲット prebuild を使う。host 要件は glibc 2.28 以上（Node 24 公式バイナリと同じ床）。
+- 各ターゲットは自マシンでのビルド必須という builder 側制約に合わせて matrix 化し、`pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64|node24-win-x64|node24-macos-arm64 --build-artifacts` を ubuntu-latest / windows-latest / macos-latest で実行する。upstream `build-exe-for-python-sdk.yml` と同呼び出しで、`DSH_BUILD_CLIENT_PROFILE=official` も同一。closure 検証・`build:artifacts`・deploy・`pkg --sea` はスクリプト側が持つ。
+- 成果物は実行ファイルと必須サイドカーと任意ダウンロードマニフェスト directory を tar.gz に固め、Actions artifact `dsh-server-single-exe-<platform>-<version>-<run id>-<attempt>` に保持する。`<version>` はルートの product version。Windows は `deepseek-harness-sdk-runtime-win-x64.exe` と `-rg.exe`、macOS は実行ファイルと `-rg` と node-pty の `-spawn-helper`、linux は従来どおり exe と `-rg`。
+- サーバー運用: システム Node 不要。exe とサイドカーを同一ディレクトリに置き `DSH_HOME=<dir> ./deepseek-harness-sdk-runtime-<platform> web --host <具体アドレス>` で GUI を提供する。単独利用では `downloads.json` を無視してよい。
+- upstream の wheel は Linux node-pty を manylinux 2.28 コンテナで再ビルドするが、本ジョブは行わず node-pty のターゲット prebuild / host install を使う。Linux host 要件は glibc 2.28 以上（Node 24 公式バイナリと同じ床）。
 - exe のプラグイン集合は閉じている: プラグインマーケットや profile の `node_modules` への bare specifier 導入は exe から効かない。外部 cordis.yml からの相対パスプラグインは有効。プラグイン導入が必要なら node-tarball 側を使う。
+- 署名はしない。Windows はダウンロードした exe に対して SmartScreen が警告を出す（詳細表示→実行は可能）、macOS はダウンロード時の quarantine 属性を `xattr -d com.apple.quarantine <path>` で外すか右クリック開きで起動できる。CI 自前でビルドした成果物を自マシンで展開するだけなら起動の妨げにはならない。
 
-### node-tarball（私有 Node 同梱の production closure）
+### node-tarball（私有 Node 同梱の production closure、linux-x64 / win-x64 / mac-arm64）
 
-- `pnpm run build:artifacts` 後、`pnpm --filter @deepseek-ai/dsh deploy --prod` で `@deepseek-ai/dsh` の production closure を物性化する。deploy 設定は upstream の python closure と同一（`node-linker=hoisted`、`scripts/python-runtime-deploy.pnpmfile.mjs` 再利用）で、展開ツリーの壊れた symlink を検査する。
-- Node ランタイムは `scripts/primary-runtime/lock.json` 固定の `node-v<nodeVersion>-linux-x64.tar.gz` を sha256 検証後に展開して同梱する。レイアウトは `bin/dsh`（私有 `node/bin/node` で `app/lib/bin.js` を起動するランチャー。バンドル内 `node/bin` を PATH 先頭に置く）、`app/`、`node/`、`versions.json`。artifact 名は `linux-x64-server-node-bundle-<version>-<run id>-<attempt>`。
+- 各プラットフォームのランナーで `pnpm run build:artifacts` 後、`pnpm --filter @deepseek-ai/dsh deploy --prod` で `@deepseek-ai/dsh` の production closure を物性化する。deploy 設定は upstream の python closure と同一（`node-linker=hoisted`、`scripts/python-runtime-deploy.pnpmfile.mjs` 再利用）で、展開ツリーの壊れた symlink を検査する（pnpm の Windows directory link は junction で `find -xtype l` に引っかからないため、この検査は Linux/macOS で厳密、Windows では launcher smoke が closure を保証する）。
+- Node ランタイムは `scripts/primary-runtime/lock.json` の `targets.<linux-x64|win-x64|mac-arm64>` が固定する tar.gz / zip を sha256 検証後に展開して同梱する（Windows の zip は system32 の bsdtar で展開）。レイアウトは `bin/dsh`（私有 `node/bin/node` で `app/lib/bin.js` を起動するランチャー。バンドル内 `node/bin` を PATH 先頭に置く）、`app/`、`node/`、`versions.json`。Windows は追加で `bin/dsh.cmd` と `bin/pnpm.cmd` を持つ（私有 `node/node.exe` を使い、POSIX 版と同じく `bin` と `node` を PATH 先頭に置く）。artifact 名は `dsh-server-node-bundle-<platform>-<version>-<run id>-<attempt>`。
 - pnpm も同梱する。版本はルート `package.json` の `packageManager`（CI と同じ固定値）から取り、npm tarball を `npm pack` で取得して sha256 を `versions.json` に記録する。`bin/pnpm` shim は bundle 私有 node で tarball の宣言 bin を起動し、`bin/dsh` ランチャーは bundle の `bin/` と `node/bin` を PATH 先頭に置くため、plugin-manager の PATH 解決（`pnpmCommand` 既定 `pnpm`）が bundle の pnpm に落ちる。
-- サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>` を実行する。システム Node には触れない。プラグイン導入など npm route の機能は pnpm 同梱によりそのまま使える。
-- CI のスモークは `dsh --help`、`dsh web --help`、`bin/pnpm --version`（私有 node で pnpm が起動すること）まで。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。
+- サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>`（Windows は `bin\dsh.cmd web --host <具体アドレス>`）を実行する。システム Node には触れない。プラグイン導入など npm route の機能は pnpm 同梱によりそのまま使える。
+- CI のスモークは `dsh --help`、`dsh web --help`、`bin/pnpm --version`（私有 node で pnpm が起動すること）まで。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。Windows レグは同じ smoke を `.cmd` 入口で実行する。
 
 ### container image（GHCR）
 
-- 追加ファイル: `deploy/container/Dockerfile`、`deploy/container/entrypoint.sh`。node-tarball と同じジョブ内で bundle から `docker build` し、`docker push` する（新 action は追加せず job レベルの `packages: write` と `GITHUB_TOKEN` を使う）。image は node-tarball route に付随するため、`server_bundles` が `single-exe` / `skip` のとき image は作られない。
+- 追加ファイル: `deploy/container/Dockerfile`、`deploy/container/entrypoint.sh`。node-tarball ジョブの linux レグのみで bundle から `docker build` し、`docker push` する（新 action は追加せず job レベルの `packages: write` と `GITHUB_TOKEN` を使う）。image は linux node-tarball route に付随するため、`server_bundles` が `single-exe` / `skip` のとき、および win/mac レグでは image は作られない。
 - image 名は `ghcr.io/<repository owner の小文字化>/dsh-web-server`。tag は `<product version>-<commit 短縮>` を常に、`latest` を `develop` push のときだけ付与する。boolean input `push_container`（既定 true）を false にするとビルドのみで push しない。
 - 土台は debian bookworm-slim に bubblewrap・git・ca-certificates・curl を入れたもので、Node と pnpm は image tag ではなく bundle 内の私有ランタイムを使う（版本の単一ソースは lock.json と `packageManager`）。`/usr/local/bin` に `dsh` と `pnpm` の symlink を置く。非 root user `dsh`、`DSH_HOME=/home/dsh/.dsh`、作業ディレクトリ `/workspace`、EXPOSE 3080。
 - entrypoint は既定で container 自身のアドレスへ bind する（`dsh web` は wildcard bind を拒否するため。docker -p のフォワードは container IP へ届く）。`DSH_WEB_HOST` / `DSH_WEB_PORT` で上書き、追加引数は `dsh web` へそのまま渡る（`--trusted-host`、`--public-url`、TLS ペアなど）。
@@ -60,5 +61,5 @@ upstream のテストが古い既定値を固定していたため、fork の動
 
 - `gh actions-lock --verify-local` は通過（ワークフロー 1 本・action 6 個の全 `uses:` に lockfile エントリあり）。
 - 変更 2・3 のテスト（`base.spec.ts`、`product-analytics.spec.ts`、`session-telemetry-otel` の loader-composition e2e）はローカル未実行。push 後の CI、または `pnpm install` 後の `pnpm run test` で検証する。
-- 変更 4 の 2 ジョブはローカル未実行。YAML パース、job 条件、launcher スクリプトの整形は静的に確認済み。実際のビルドは `develop` push または `workflow_dispatch`（`server_bundles` 選択）で検証する。
+- 変更 4 の 2 ジョブ（linux/win/mac matrix）はローカル未実行。YAML パース、job / matrix 条件式、step 内 bash スクリプト（launcher・`dsh.cmd` / `pnpm.cmd` 生成、`${PNPM_ENTRY//\//\\}` 展開）は静的に確認済み。`bash -n` はこの開発マシンで実行不可（WSL 無効、git-bash は harness sandbox で signal pipe 不可）のため、実ビルド時に CI で検証する。
 - 変更 4 の container image 追加（`docker build` / GHCR push ステップと `deploy/container/`）もローカル未実行。image ビルドと push は CI でのみ検証する。
