@@ -6,7 +6,8 @@
 
 - 追加ファイル: `.github/workflows/release-build-unsigned.yml`、`.github/workflows/actions.lock`
 - GitHub-hosted ランナーで Windows x64 NSIS インストーラと macOS arm64 DMG を unsigned ビルドする。署名・Apple notarization・update feed 公開は走らない。成果物は Actions artifacts に 14 日間保持され、release には公開されない。
-- トリガー: `workflow_dispatch`（手動入力可）と `push`（`develop` ブランチのみ）。push ではデフォルト値で走る: バージョンモード `build-number`、app ID `com.deepseek.dsh`、必須更新ポリシー origin `https://update.invalid`。
+- desktop ジョブの起動は `workflow_dispatch` の `build_desktop: true` のみ（既定 false、`develop` push では走らない）。明示 dispatch 時の既定はバージョンモード `build-number`、app ID `com.deepseek.dsh`、必須更新ポリシー origin `https://update.invalid`。`develop` push が組むのは変更 4 の web サーバー同梱物（linux の 2 ルート + container image）だけ。
+- desktop の Windows leg は `windows-2025` 固定。`windows-latest`（VS 18、MSVC 14.52+）では packaging stage が組む `packages/computer-use/app-cast` native build が `<experimental/coroutine>` の廃止エラー STL1011（error C2338）で失敗する（実測: run 52576258480）。windows-2025 は MSVC 14.4x 系で upstream の native Windows CI と同じ床。
 - Windows の必須更新ポリシー origin は packaging が設定必須のため、解決不能な予約 TLD `update.invalid` を埋め込んでいる。パッケージ済みアプリは 10 分間隔でこの origin へポリシー取得を試みるが、DNS が解決できず送信ペイロードは外部に出ない。macOS unsigned ビルドはポリシー自体を持たない。unsigned ビルドは自動更新 feed も設定しない。
 - action 参照は `gh actions-lock` で `.github/workflows/actions.lock` に SHA 固定済み（ロック解決はこのファイルに載ったワークフローにだけ適用され、既存の他ワークフローは従来のまま）。
 - Dependabot の GitHub Actions 更新は upstream 既存の `.github/dependabot.yml`（`github-actions` ecosystem）がカバーするため、追加設定はない。
@@ -30,11 +31,11 @@ upstream のテストが古い既定値を固定していたため、fork の動
 
 ## 4. web サーバー同梱物ジョブ（Linux/Windows/macOS）（変更）
 
-`.github/workflows/release-build-unsigned.yml` に web サーバー向け同梱物を 2 本作るジョブを追加し、Linux x64・Windows x64・macOS arm64 の 3 プラットフォームを各ネイティブランナーでビルドする matrix にした（desktop の Electron インストーラを使わない場合、win/mac も web サーバー版で足り、署名問題はダウンロード時の SmartScreen / Gatekeeper 警告に縮退する）。`workflow_dispatch` input は `server_bundles`（`both` / `single-exe` / `node-tarball` / `skip`、既定 `both`）、`server_platforms`（`all` / `linux` / `windows` / `macos`、dispatch 既定 `all`）、`build_desktop`（既定 true、false で desktop 2 ジョブを省略し web サーバー同梱物だけ作る）の 3 本。`develop` push は `server_bundles` 既定で両ルート、`server_platforms` は既定値に関係なく linux のみ（mac ランナー時間を push ごとに消費しない）。追加した `uses:` は同ファイル既存のロック済み action だけで、新 action は加えていない。server 2 ジョブの step は全プラットフォーム bash で走り（upstream `build-exe-for-python-sdk.yml` も windows ランナーで bash install を使う実積に従う）、reg 書き込みの Developer Mode step だけネイティブ pwsh。
+`.github/workflows/release-build-unsigned.yml` に web サーバー向け同梱物を 2 本作るジョブを追加し、Linux x64・Windows x64・macOS arm64 の 3 プラットフォームを各ネイティブランナーでビルドする matrix にした（desktop の Electron インストーラを使わない場合、win/mac も web サーバー版で足り、署名問題はダウンロード時の SmartScreen / Gatekeeper 警告に縮退する）。`workflow_dispatch` input は `server_bundles`（`both` / `single-exe` / `node-tarball` / `skip`、既定 `both`）、`server_platforms`（`all` / `linux` / `windows` / `macos`、dispatch 既定 `all`）、`build_desktop`（既定 false、true のときだけ desktop 2 ジョブを足す）の 3 本。`develop` push は `server_bundles` 既定で両ルート、`server_platforms` は既定値に関係なく linux のみ（mac ランナー時間を push ごとに消費しない）。server ジョブの Windows レグは `windows-2025`（desktop と同じ固定で、イメージ変動からの偶発を防ぐ）。追加した `uses:` は同ファイル既存のロック済み action だけで、新 action は加えていない。server 2 ジョブの step は全プラットフォーム bash で走り（upstream `build-exe-for-python-sdk.yml` も windows ランナーで bash install を使う実積に従う）、reg 書き込みの Developer Mode step だけネイティブ pwsh。
 
 ### single-exe（upstream の Python SDK ランタイム構築の再利用、linux-x64 / win-x64 / macos-arm64）
 
-- 各ターゲットは自マシンでのビルド必須という builder 側制約に合わせて matrix 化し、`pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64|node24-win-x64|node24-macos-arm64 --build-artifacts` を ubuntu-latest / windows-latest / macos-latest で実行する。upstream `build-exe-for-python-sdk.yml` と同呼び出しで、`DSH_BUILD_CLIENT_PROFILE=official` も同一。closure 検証・`build:artifacts`・deploy・`pkg --sea` はスクリプト側が持つ。
+- 各ターゲットは自マシンでのビルド必須という builder 側制約に合わせて matrix 化し、`pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64|node24-win-x64|node24-macos-arm64 --build-artifacts` を ubuntu-latest / windows-2025 / macos-latest で実行する。upstream `build-exe-for-python-sdk.yml` と同呼び出しで、`DSH_BUILD_CLIENT_PROFILE=official` も同一。closure 検証・`build:artifacts`・deploy・`pkg --sea` はスクリプト側が持つ。
 - 成果物は実行ファイルと必須サイドカーと任意ダウンロードマニフェスト directory を tar.gz に固め、Actions artifact `dsh-server-single-exe-<platform>-<version>-<run id>-<attempt>` に保持する。`<version>` はルートの product version。Windows は `deepseek-harness-sdk-runtime-win-x64.exe` と `-rg.exe`、macOS は実行ファイルと `-rg` と node-pty の `-spawn-helper`、linux は従来どおり exe と `-rg`。
 - サーバー運用: システム Node 不要。exe とサイドカーを同一ディレクトリに置き `DSH_HOME=<dir> ./deepseek-harness-sdk-runtime-<platform> web --host <具体アドレス>` で GUI を提供する。単独利用では `downloads.json` を無視してよい。
 - upstream の wheel は Linux node-pty を manylinux 2.28 コンテナで再ビルドするが、本ジョブは行わず node-pty のターゲット prebuild / host install を使う。Linux host 要件は glibc 2.28 以上（Node 24 公式バイナリと同じ床）。
@@ -57,9 +58,17 @@ upstream のテストが古い既定値を固定していたため、fork の動
 - entrypoint は既定で container 自身のアドレスへ bind する（`dsh web` は wildcard bind を拒否するため。docker -p のフォワードは container IP へ届く）。`DSH_WEB_HOST` / `DSH_WEB_PORT` で上書き、追加引数は `dsh web` へそのまま渡る（`--trusted-host`、`--public-url`、TLS ペアなど）。
 - container 内の sandbox 強制は host の namespace・seccomp 方針依存（必要なら `--security-opt seccomp=unconfined` 等）。未強制でも confined なコマンドだけが `SANDBOX_UNAVAILABLE` で fail closed し、サーバー自体は動作する。
 
+## 5. apps/cli に cordis-plugin-group を依存追加（変更）
+
+`pnpm run build` 系では workspace install が app-boot の peer として `@deepseek-ai/cordis-plugin-group` を置くが、`pnpm deploy --prod` は peer を自動導入しない。node-tarball の deploy root である `@deepseek-ai/dsh`（`apps/cli/package.json`）は vendored peer を `cordis` / `include` / `loader` / `timer` / `schemastery` だけ dependencies に上げていたため、deploy closure から group が抜け、launcher smoke（`dsh --help`）が `ERR_MODULE_NOT_FOUND: '@deepseek-ai/cordis-plugin-group'`（`dsh-app-boot/lib/index.js` の import）で失敗した（実測: run 52576258480 の node-tarball ジョブ）。upstream の python closure（`python/sdk-runtime/package.json`）は同じ peer を明示 dependencies に上げており、その前例に従って `apps/cli/package.json` の dependencies に `"@deepseek-ai/cordis-plugin-group": "workspace:~"` を追加した。
+
+- `pnpm-lock.yaml` の `importers['apps/cli']` に `link:../../vendor/group` 相当の 3 行を同形式で追記。開発マシン（harness sandbox）は pnpm の atomic lock 書き込み（tmp → 既存ファイル rename）を許可しないため pnpm 自身の更新は使えず、追記は手編集。同一コマンドでの検証は不可。
+- 検証: `pnpm install --frozen-lockfile --lockfile-only` が exit 0（manifest と lock の整合確認、lock 無変更）。`pnpm install --lockfile-only`（lock 書換え版）は sandbox の EPERM で実行できず、エスカレーションはユーザー却下。CI の `pnpm install --frozen-lockfile` で最終確認する。
+
 ## 検証状況（2026-12-30 時点）
 
 - `gh actions-lock --verify-local` は通過（ワークフロー 1 本・action 6 個の全 `uses:` に lockfile エントリあり）。
 - 変更 2・3 のテスト（`base.spec.ts`、`product-analytics.spec.ts`、`session-telemetry-otel` の loader-composition e2e）はローカル未実行。push 後の CI、または `pnpm install` 後の `pnpm run test` で検証する。
 - 変更 4 の 2 ジョブ（linux/win/mac matrix）はローカル未実行。YAML パース、job / matrix 条件式、step 内 bash スクリプト（launcher・`dsh.cmd` / `pnpm.cmd` 生成、`${PNPM_ENTRY//\//\\}` 展開）は静的に確認済み。`bash -n` はこの開発マシンで実行不可（WSL 無効、git-bash は harness sandbox で signal pipe 不可）のため、実ビルド時に CI で検証する。
+- 変更 4 の初回 CI（run 52576258480、2026-12-30 push）: linux single-exe は成功。node-tarball は launcher smoke で group 欠落（→ 変更 5 で修正）、desktop windows は app-cast native build の STL1011（→ desktop を `windows-2025` 固定、既定で push 時に走らせない）。desktop mac は run 途中でキャンセル完了扱い（失敗ログなし）。
 - 変更 4 の container image 追加（`docker build` / GHCR push ステップと `deploy/container/`）もローカル未実行。image ビルドと push は CI でのみ検証する。

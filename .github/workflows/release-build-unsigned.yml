@@ -16,12 +16,13 @@
 # See `apps/desktop/packaging/README.md#unsigned-windows-test-installer` and
 # `#local-macos-dmg-without-release-signing`.
 #
-# A push to `develop` runs the same build for the pushed commit with the
-# defaults below: build-number versioning, app ID `com.deepseek.dsh`, and the
-# unreachable `https://update.invalid` update origin. Every `uses:` ref is pinned
-# to an immutable commit SHA by `.github/workflows/actions.lock`
-# (`gh actions-lock`), and the `github-actions` Dependabot ecosystem in
-# `.github/dependabot.yml` keeps those pins current.
+# A push to `develop` builds only the web-server bundles (the Linux pair plus
+# the container image). The desktop installers need `build_desktop: true` from a
+# manual dispatch, which then uses the defaults below: build-number versioning,
+# app ID `com.deepseek.dsh`, and the unreachable `https://update.invalid`
+# update origin. Every `uses:` ref is pinned to an immutable commit SHA by
+# `.github/workflows/actions.lock` (`gh actions-lock`), and the `github-actions`
+# Dependabot ecosystem in `.github/dependabot.yml` keeps those pins current.
 #
 # Two further jobs build web-server bundles (not desktop installers) for Linux,
 # Windows x64, and macOS arm64 on each target's native runner: `single-exe` runs
@@ -31,8 +32,8 @@
 # closure and vendors the Node runtime pinned by
 # `scripts/primary-runtime/lock.json` for that platform. `server_bundles` selects
 # the routes, `server_platforms` selects the platforms, and `build_desktop`
-# toggles the installers; a `develop` push builds the desktop installers and the
-# Linux server pair only. The server jobs run their steps in bash on every
+# toggles the installers (default false, never on push). The server jobs run
+# their steps in bash on every
 # platform (the upstream single-exe workflow installs under bash on Windows too),
 # with native PowerShell only for the registry Developer-Mode step. The Linux
 # `node-tarball` leg additionally builds a web-server container image
@@ -80,9 +81,9 @@ on:
         default: all
         required: true
       build_desktop:
-        description: 'desktop インストーラ (Windows NSIS / macOS DMG) をビルドするか (false=web サーバー同梱物のみ。署名不要な web サーバー版で足りる場合にランナー時間を節約する)'
+        description: 'desktop インストーラ (Windows NSIS / macOS DMG) をビルドするか (false=web サーバー同梱物のみ。develop push では常にスキップ。Windows leg は windows-2025 でビルドする)'
         type: boolean
-        default: true
+        default: false
         required: true
       push_container:
         description: 'node-tarball ジョブ (linux レグ) がビルドする web サーバー image を GHCR へ push するか (false=ビルドのみで push しない)'
@@ -107,8 +108,11 @@ env:
 jobs:
   windows-x64:
     name: unsigned / windows-x64
-    if: ${{ inputs.build_desktop || github.event_name == 'push' }}
-    runs-on: windows-latest
+    if: ${{ inputs.build_desktop == true }}
+    # windows-2025 keeps the MSVC 14.4x toolchain. windows-latest (VS 18, MSVC
+    # 14.52+) turns the deprecated <experimental/coroutine> used by the app-cast
+    # native build into error STL1011, and the packaging stage compiles it.
+    runs-on: windows-2025
     timeout-minutes: 240
     defaults:
       run:
@@ -218,7 +222,7 @@ jobs:
 
   mac-arm64:
     name: unsigned / mac-arm64
-    if: ${{ inputs.build_desktop || github.event_name == 'push' }}
+    if: ${{ inputs.build_desktop == true }}
     # macos-latest is an Apple Silicon image; the target command rejects any
     # other host architecture.
     runs-on: macos-latest
@@ -311,7 +315,7 @@ jobs:
             platform_id: linux-x64
             pkg_target: node24-linux-x64
           - os: windows
-            runner: windows-latest
+            runner: windows-2025
             platform_id: win-x64
             pkg_target: node24-win-x64
           - os: macos
@@ -445,7 +449,7 @@ jobs:
             platform_id: linux-x64
             lock_target: linux-x64
           - os: windows
-            runner: windows-latest
+            runner: windows-2025
             platform_id: win-x64
             lock_target: win-x64
           - os: macos
