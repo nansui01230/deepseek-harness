@@ -1,0 +1,252 @@
+# Unsigned Desktop release builds on GitHub-hosted runners: the Windows x64 NSIS
+# installer and the macOS arm64 DMG, with no signing identity, no Apple
+# notarization, and no update-feed publication. Each job runs the repository's
+# own `--unsigned` packaging command, so the full build, the isolated runtime
+# preparation, and the packaged-runtime smoke all run; only signing and upload
+# are skipped. Outputs land under
+# `apps/desktop/.desktop-build/targets/<target>/unsigned-artifacts/` and are
+# retained as Actions artifacts, never published as a release.
+#
+# These installers are for internal testing on a fork. Windows SmartScreen warns
+# on an unsigned download, and macOS Gatekeeper may block an unnotarized DMG.
+#
+# Requirements the hosted images already satisfy: Node 24, pnpm from the root
+# `packageManager`, Git, tar, Python, PowerShell 7, Visual C++ Build Tools with a
+# Windows SDK, .NET SDK, and an Apple toolchain on the macOS image.
+# See `apps/desktop/packaging/README.md#unsigned-windows-test-installer` and
+# `#local-macos-dmg-without-release-signing`.
+#
+# A push to `develop` runs the same build for the pushed commit with the
+# defaults below: build-number versioning, app ID `com.deepseek.dsh`, and the
+# unreachable `https://update.invalid` update origin. Every `uses:` ref is pinned
+# to an immutable commit SHA by `.github/workflows/actions.lock`
+# (`gh actions-lock`), and the `github-actions` Dependabot ecosystem in
+# `.github/dependabot.yml` keeps those pins current.
+name: Release Build · Unsigned · Desktop
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+    inputs:
+      version_mode:
+        description: 'バージョン: build-number は <UTC日付>.<run>.<attempt> を付加。follow-dsh は checkout の product version を直接使用。manual は build_version を使用'
+        type: choice
+        options: [build-number, follow-dsh, manual]
+        default: build-number
+        required: true
+      build_version:
+        description: 'manual 時のみ: checkout の product version を拡張する完全なバージョン (例 0.2.3-alpha.4.20261230.1)'
+        type: string
+        default: ''
+        required: false
+      windows_app_id:
+        description: 'Windows ビルドのアプリ ID (apps/desktop/.env.windows の DSH_DESKTOP_APP_ID)'
+        type: string
+        default: com.deepseek.dsh
+        required: true
+      mandatory_update_origin:
+        description: 'Windows 必須更新ポリシーの HTTPS オリジン (パス不可)。packaging が必須とする値で、到達不能なオリジンの場合アプリ側は unavailable と表示する'
+        type: string
+        default: https://update.invalid
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  # A long packaging run is never replaced mid-build; a newer dispatch queues behind it.
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PRIMARY_NODE_VERSION: '^24.22.3'
+  DSH_TELEMETRY_DISABLED: '1'
+  # Experimental TypeScript compiler switch (docs/development.md#typescript-project-layout).
+  DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER: ${{ vars.DSH_EXPERIMENTAL_TYPESCRIPT_COMPILER }}
+
+jobs:
+  windows-x64:
+    name: unsigned / windows-x64
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      PACKAGE_VERSION_MODE: ${{ inputs.version_mode || 'build-number' }}
+      PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
+      PACKAGE_APP_ID: ${{ inputs.windows_app_id || 'com.deepseek.dsh' }}
+      PACKAGE_MANDATORY_UPDATE_ORIGIN: ${{ inputs.mandatory_update_origin || 'https://update.invalid' }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+      - name: Enable Developer Mode (symlink support)
+        run: >-
+          reg add "HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock"
+          /t REG_DWORD /f /v "AllowDevelopmentWithoutDevLicense" /d "1"
+      # .env.windows is git-ignored, so a fresh checkout has none. The unsigned
+      # Windows command still reads it: unlike macOS, Windows packaging requires
+      # the app ID and the mandatory-update policy origin even when unsigned.
+      # Deployment `production` keeps the policy single-valued: no
+      # allowedAuthOrigins list is accepted and no update feed is configured,
+      # because unsigned builds omit automatic-update configuration entirely.
+      - name: Write Windows packaging settings
+        run: |
+          if ($env:PACKAGE_APP_ID -notmatch '^[A-Za-z0-9]+(?:\.[A-Za-z0-9-]+)+$') { throw 'windows_app_id must be a reverse-DNS identifier' }
+          if ($env:PACKAGE_MANDATORY_UPDATE_ORIGIN -notmatch '^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$') { throw 'mandatory_update_origin must be an HTTPS origin without credentials, path, query, or fragment' }
+          @(
+            'DSH_DESKTOP_AUTO_UPDATE_ENV=production',
+            "DSH_DESKTOP_APP_ID=$env:PACKAGE_APP_ID",
+            "DSH_DESKTOP_MANDATORY_UPDATE_PROD_ORIGIN=$env:PACKAGE_MANDATORY_UPDATE_ORIGIN",
+            'DSH_DESKTOP_WINDOWS_COMPRESSION_LEVEL=3'
+          ) | Set-Content -LiteralPath apps/desktop/.env.windows -Encoding utf8NoBOM
+      # The Computer Use helper stage of Windows packaging publishes a .NET
+      # executable, so the .NET SDK belongs to the toolchain check below.
+      - uses: actions/setup-dotnet@v6.1.0
+        with:
+          dotnet-version: '10.0.x'
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        run: |
+          $store = ((pnpm store path --silent) | Select-Object -Last 1).Trim()
+          if (-not $store) { throw 'pnpm store path returned no directory' }
+          "path=$store" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v6.1.0
+        id: pnpm-cache
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-
+      - name: Install (immutable)
+        run: |
+          pnpm install --frozen-lockfile
+          exit $LASTEXITCODE
+      # A miss is saved right after installation so a later packaging failure
+      # still leaves the dependency store warm for the next run.
+      - uses: actions/cache/save@v6.1.0
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      - name: Resolve build version
+        id: version
+        run: |
+          node --input-type=module -e "const fs = await import('node:fs'); const { pathToFileURL } = await import('node:url'); const { desktopCiVersion } = await import(new URL('apps/desktop/scripts/desktop-ci-version.mjs', pathToFileURL(process.cwd() + '/')).href); const version = desktopCiVersion(process.env, JSON.parse(fs.readFileSync('apps/desktop/package.json', 'utf8')).version); fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + String.fromCharCode(10))"
+          exit $LASTEXITCODE
+      # The cheap preflight fails on a missing tool or setting before the full build.
+      - name: Check packaging configuration and toolchain
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          pnpm run package:desktop:win:x64:unsigned --check --build-version $env:PACKAGE_VERSION
+          exit $LASTEXITCODE
+      - name: Build unsigned installer
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          pnpm run package:desktop:win:x64:unsigned --build-version $env:PACKAGE_VERSION
+          exit $LASTEXITCODE
+      - name: Retain unsigned installer
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-x64-unsigned-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/desktop/.desktop-build/targets/win-x64/unsigned-artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain packaging diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: windows-x64-unsigned-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 14
+
+  mac-arm64:
+    name: unsigned / mac-arm64
+    # macos-latest is an Apple Silicon image; the target command rejects any
+    # other host architecture.
+    runs-on: macos-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: bash
+    env:
+      PACKAGE_VERSION_MODE: ${{ inputs.version_mode || 'build-number' }}
+      PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6.1.0
+        id: pnpm-cache
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-
+      - name: Install (immutable)
+        run: pnpm install --frozen-lockfile
+      - uses: actions/cache/save@v6.1.0
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      - name: Resolve build version
+        id: version
+        run: >-
+          node --input-type=module -e "const fs = await import('node:fs'); const { pathToFileURL } = await import('node:url'); const { desktopCiVersion } = await import(new URL('apps/desktop/scripts/desktop-ci-version.mjs', pathToFileURL(process.cwd() + '/')).href); const version = desktopCiVersion(process.env, JSON.parse(fs.readFileSync('apps/desktop/package.json', 'utf8')).version); fs.appendFileSync(process.env.GITHUB_OUTPUT, 'version=' + version + String.fromCharCode(10))"
+      # An unsigned macOS build reads no .env.macos and no release settings, so
+      # the preflight only checks local configuration and the toolchain.
+      - name: Check packaging configuration and toolchain
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: pnpm run package:desktop:mac:arm64:unsigned --check --build-version "$PACKAGE_VERSION"
+      - name: Build unsigned disk image
+        env:
+          PACKAGE_VERSION: ${{ steps.version.outputs.version }}
+        run: pnpm run package:desktop:mac:arm64:unsigned --build-version "$PACKAGE_VERSION"
+      - name: Retain unsigned disk image
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-arm64-unsigned-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: apps/desktop/.desktop-build/targets/mac-arm64/unsigned-artifacts/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+      - name: Retain packaging diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-arm64-unsigned-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 14
