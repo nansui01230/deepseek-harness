@@ -30,6 +30,9 @@
 # `@deepseek-ai/dsh` production closure and vendors the Node runtime pinned by
 # `scripts/primary-runtime/lock.json`. The `server_bundles` switch selects them;
 # a `develop` push builds both.
+# The node-tarball job additionally builds a web-server container image
+# (`deploy/container/Dockerfile`) from that bundle and pushes it to GHCR unless
+# `push_container` is false. The image follows the node-tarball route only.
 name: Release Build · Unsigned · Desktop
 
 on:
@@ -64,6 +67,11 @@ on:
         type: choice
         options: [both, single-exe, node-tarball, skip]
         default: both
+        required: true
+      push_container:
+        description: 'node-tarball ジョブがビルドする web サーバー image を GHCR へ push するか (false=ビルドのみで push しない)'
+        type: boolean
+        default: true
         required: true
 
 permissions:
@@ -355,6 +363,10 @@ jobs:
     if: ${{ (inputs.server_bundles || 'both') != 'skip' && (inputs.server_bundles || 'both') != 'single-exe' }}
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    permissions:
+      # packages: write lets this job push the web-server image to GHCR.
+      contents: read
+      packages: write
     defaults:
       run:
         shell: bash
@@ -456,6 +468,43 @@ jobs:
           set -euo pipefail
           mv stage-server "dsh-server-node-bundle-linux-x64-$VERSION"
           tar -czf "dsh-server-node-bundle-linux-x64-$VERSION.tar.gz" "dsh-server-node-bundle-linux-x64-$VERSION"
+      - name: Stage image context
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p docker-context
+          cp deploy/container/entrypoint.sh docker-context/entrypoint.sh
+          cp -r "dsh-server-node-bundle-linux-x64-$VERSION" docker-context/bundle
+          chmod +x docker-context/entrypoint.sh
+      - name: Build web server image
+        id: image
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          OWNER: ${{ github.repository_owner }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/$(printf '%s' "$OWNER" | tr '[:upper:]' '[:lower:]')/dsh-web-server"
+          # The immutable tag pins product version plus commit so repeated
+          # develop runs never overwrite each other.
+          primary="$image:$VERSION-${GITHUB_SHA::7}"
+          docker build -f deploy/container/Dockerfile -t "$primary" docker-context
+          echo "primary=$primary" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = 'push' ]; then
+            docker tag "$primary" "$image:latest"
+            echo "latest=$image:latest" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push web server image to GHCR
+        if: inputs.push_container
+        env:
+          IMAGE_PRIMARY: ${{ steps.image.outputs.primary }}
+          IMAGE_LATEST: ${{ steps.image.outputs.latest }}
+        run: |
+          set -euo pipefail
+          echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u '${{ github.actor }}' --password-stdin
+          docker push "$IMAGE_PRIMARY"
+          if [ -n "$IMAGE_LATEST" ]; then docker push "$IMAGE_LATEST"; fi
       - name: Retain server bundle
         uses: actions/upload-artifact@v7.0.2
         with:

@@ -47,8 +47,17 @@ upstream のテストが古い既定値を固定していたため、fork の動
 - サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>` を実行する。システム Node には触れない。プラグイン導入など npm route の機能はそのまま残るが、pnpm は同梱しない。プラグイン導入を使うならサーバー側で pnpm を用意する。
 - CI のスモークは `dsh --help` と `dsh web --help` のみ。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。
 
+### container image（GHCR）
+
+- 追加ファイル: `deploy/container/Dockerfile`、`deploy/container/entrypoint.sh`。node-tarball と同じジョブ内で bundle から `docker build` し、`docker push` する（新 action は追加せず job レベルの `packages: write` と `GITHUB_TOKEN` を使う）。image は node-tarball route に付随するため、`server_bundles` が `single-exe` / `skip` のとき image は作られない。
+- image 名は `ghcr.io/<repository owner の小文字化>/dsh-web-server`。tag は `<product version>-<commit 短縮>` を常に、`latest` を `develop` push のときだけ付与する。boolean input `push_container`（既定 true）を false にするとビルドのみで push しない。
+- 土台は debian bookworm-slim に bubblewrap・git・ca-certificates・curl を入れたもので、Node は image tag ではなく bundle 内の私有ランタイムを使う（Node 版本的单一源は lock.json のまま）。非 root user `dsh`、`DSH_HOME=/home/dsh/.dsh`、作業ディレクトリ `/workspace`、EXPOSE 3080。
+- entrypoint は既定で container 自身のアドレスへ bind する（`dsh web` は wildcard bind を拒否するため。docker -p のフォワードは container IP へ届く）。`DSH_WEB_HOST` / `DSH_WEB_PORT` で上書き、追加引数は `dsh web` へそのまま渡る（`--trusted-host`、`--public-url`、TLS ペアなど）。
+- container 内の sandbox 強制は host の namespace・seccomp 方針依存（必要なら `--security-opt seccomp=unconfined` 等）。未強制でも confined なコマンドだけが `SANDBOX_UNAVAILABLE` で fail closed し、サーバー自体は動作する。
+
 ## 検証状況（2026-12-30 時点）
 
 - `gh actions-lock --verify-local` は通過（ワークフロー 1 本・action 6 個の全 `uses:` に lockfile エントリあり）。
 - 変更 2・3 のテスト（`base.spec.ts`、`product-analytics.spec.ts`、`session-telemetry-otel` の loader-composition e2e）はローカル未実行。push 後の CI、または `pnpm install` 後の `pnpm run test` で検証する。
 - 変更 4 の 2 ジョブはローカル未実行。YAML パース、job 条件、launcher スクリプトの整形は静的に確認済み。実際のビルドは `develop` push または `workflow_dispatch`（`server_bundles` 選択）で検証する。
+- 変更 4 の container image 追加（`docker build` / GHCR push ステップと `deploy/container/`）もローカル未実行。image ビルドと push は CI でのみ検証する。
