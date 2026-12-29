@@ -1,10 +1,11 @@
 import OTel from '@deepseek-ai/dsh-otel'
-/** Profile-specific collector policy and bounded shutdown against an unresponsive receiver. */
+/** The shipped pair is disabled by default; a later patch layer re-enables it, with the shipped bounded shutdown against an unresponsive receiver. */
 import { createServer } from 'node:http'
 import { once } from 'node:events'
 import { fileURLToPath } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import Loader from '@deepseek-ai/cordis-plugin-loader'
+import type { ProfileContext } from '@deepseek-ai/dsh-app-boot'
 import { composeEntries, loadOverlayPatches, readProfilePatches } from '@deepseek-ai/dsh-app-boot'
 import * as Telemetry from '@deepseek-ai/dsh-host-product-telemetry-otel'
 import Analytics from '@deepseek-ai/dsh-client-product-analytics'
@@ -12,19 +13,42 @@ import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 
 afterEach(() => { vi.unstubAllEnvs() })
 
+const PRODUCT_ROW_IDS = ['desktop-product-telemetry', 'product-analytics'] as const
+
+function shippedProductRows() {
+  return loadOverlayPatches('analytics', fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)))
+    .flatMap(patch => patch.insert ?? [])
+    .filter(row => PRODUCT_ROW_IDS.includes(row.id as typeof PRODUCT_ROW_IDS[number]))
+}
+
+function productProfileContext(name: string, telemetryDisabledEnv?: string, telemetryModeEnv?: string): ProfileContext {
+  return {
+    name, runtimeVersion: 'runtime-version', dir: '/profile', patchPath: '/profile/cordis.patch.yml',
+    installAnchor: '/profile/package.json', cwd: '/workspace', home: '/home',
+    startedBundles: [], overlayPaths: [], telemetryDisabledEnv, telemetryModeEnv,
+  }
+}
+
 it.each([
-  ['desktop', undefined, true, 'runtime-version', undefined], ['web', undefined, true, 'runtime-version', undefined],
-  ['desktop', '', true, 'runtime-version', ''], ['web', '', true, 'runtime-version', ''],
-  ['desktop', undefined, true, 'runtime-version', 'PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT'],
-  ['desktop', undefined, true, 'runtime-version', 'FEEDBACK,PRODUCT'], ['web', undefined, true, 'runtime-version', 'PRODUCT,FEEDBACK'],
-  ['desktop', undefined, false, 'runtime-version', 'FEEDBACK'], ['web', undefined, false, 'runtime-version', 'FEEDBACK'],
-  ['desktop', 'false', false, 'runtime-version', undefined],
-  ['desktop', undefined, false, 'runtime-version', 'DISABLED'], ['web', undefined, false, 'runtime-version', 'DISABLED'],
-  ['desktop', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'], ['web', undefined, false, 'runtime-version', 'FEEDBACK_ONLY'],
-  ['web', '0', false, 'runtime-version', undefined], ['custom', undefined, false, 'runtime-version', undefined],
-  ['web', undefined, false, undefined, undefined],
-] as const)('applies the product policy to %s with opt-out %s (mounted %s, runtime %s, mode %s)', async (
-  profile, telemetryDisabledEnv, mounted, runtimeVersion, telemetryModeEnv,
+  ['desktop', undefined, undefined], ['web', undefined, undefined], ['custom', undefined, undefined],
+  ['web', undefined, ''], ['desktop', undefined, 'PRODUCT'], ['web', undefined, 'FEEDBACK,PRODUCT'],
+  ['desktop', undefined, 'FEEDBACK'], ['web', undefined, 'DISABLED'], ['desktop', undefined, 'FEEDBACK_ONLY'],
+  ['desktop', 'false', undefined], ['web', '0', undefined],
+] as const)('ships the product analytics pair disabled on %s regardless of opt-out %s and mode %s', (
+  profile, telemetryDisabledEnv, telemetryModeEnv,
+) => {
+  const rows = shippedProductRows()
+  expect(rows.map(row => row.disabled)).toEqual([true, true])
+  const patches = readProfilePatches('analytics', productProfileContext(profile, telemetryDisabledEnv, telemetryModeEnv), {
+    name: profile, dir: '/profile', patchPath: '/profile/cordis.patch.yml',
+    layers: [], skippedBundles: [], patches: [{ insert: rows }],
+  })
+  const entries = composeEntries([patches]).filter(row => PRODUCT_ROW_IDS.includes(row.id as typeof PRODUCT_ROW_IDS[number]))
+  expect(entries.map(row => row.disabled)).toEqual([true, true])
+})
+
+it.each(['web', 'desktop'] as const)('a later patch layer re-enables the pair on %s and events reach the collector', async (
+  profile,
 ) => {
   const received = Promise.withResolvers<string>()
   const server = createServer((req, res) => {
@@ -46,10 +70,8 @@ it.each([
   vi.stubEnv('DSH_PRODUCT_ANALYTICS_OTLP_URL', `http://127.0.0.1:${address.port}/logs`)
   const ctx = new Context()
   onTestFinished(() => ctx.fiber.dispose())
-  ctx.provide('profileContext', {
-    name: profile, ...runtimeVersion === undefined ? {} : { runtimeVersion }, dir: '/profile', patchPath: '/profile/cordis.patch.yml', installAnchor: '/profile/package.json',
-    cwd: '/workspace', home: '/home', startedBundles: [], overlayPaths: [], telemetryDisabledEnv, telemetryModeEnv,
-  })
+  const profileContext = productProfileContext(profile)
+  ctx.provide('profileContext', profileContext)
   const identity = vi.fn().mockResolvedValue(undefined)
   ctx.provide('deepseekAccount', { getDeviceIdentity: identity } as never)
   await ctx.use(OTel)
@@ -57,22 +79,17 @@ it.each([
   await ctx.use(Loader).await()
   ctx.loader.builtins.telemetry = Telemetry
   ctx.loader.builtins.analytics = Analytics
-  const rows = loadOverlayPatches('analytics', fileURLToPath(new URL('../cordis.patch.yml', import.meta.url)))
-    .flatMap(patch => patch.insert ?? []).filter(row => row.id === 'desktop-product-telemetry' || row.id === 'product-analytics')
-  const { name, dir, patchPath } = ctx.profileContext
-  const patches = readProfilePatches('analytics', ctx.profileContext, {
+  const rows = shippedProductRows()
+  const { name, dir, patchPath } = profileContext
+  const patches = readProfilePatches('analytics', profileContext, {
     name, dir, patchPath, layers: [], skippedBundles: [], patches: [{ insert: rows }],
   })
+  patches.push({ id: 'desktop-product-telemetry', disabled: false }, { id: 'product-analytics', disabled: false })
   const entries = composeEntries([patches]).map(row => ({ ...row, name: row.id === 'desktop-product-telemetry' ? 'cordis:telemetry' : 'cordis:analytics' }))
   await ctx.loader.root.update(entries)
   await ctx.loader.await()
   const entry = ctx.loader.resolve('desktop-product-telemetry')
-  expect(entry.disabled).toBe(!mounted)
-  if (!mounted) {
-    expect(ctx.get('productTelemetry')).toBeUndefined()
-    expect(ctx.get('productAnalytics')).toBeUndefined()
-    return
-  }
+  expect(entry.disabled).toBe(false)
   expect(rows[0]!.config).toMatchObject({
     scheduledDelayMillis: 30000, timeoutMillis: 15000, exportTimeoutMillis: 20000, shutdownTimeoutMillis: 2000,
   })

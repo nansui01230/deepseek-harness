@@ -1,7 +1,11 @@
-# Test-only patch over the shipped headless profile. The driver points the
-# production telemetry row at its mock collector through the public env vars.
+# Test-only patch over the shipped headless profile. The shipped row defaults
+# to mode DISABLED, so the fixture restores FEEDBACK_ONLY for the capture
+# smokes; the driver points the production telemetry row at its mock collector
+# through the public env vars.
 - id: session-telemetry-otel
   disabled: false
+  config:
+    mode: FEEDBACK_ONLY
 
 - id: headless-startup
   disabled: true

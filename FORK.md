@@ -1,0 +1,34 @@
+# FORK.md — upstream からの変更記録
+
+この fork（`nansui01230/deepseek-harness`、upstream `shiguredo/deepseek-harness`、運用ブランチ `develop`）が upstream に加えた変更を一元管理する。upstream との rebase / merge 時は本ファイルの各項目と差分を対照する。ドキュメント（package README 含む）は upstream の記述のまま変更しない方針で、既定値の実効値は本書が記録する。
+
+## 1. Unsigned desktop release build ワークフロー（新規）
+
+- 追加ファイル: `.github/workflows/release-build-unsigned.yml`、`.github/workflows/actions.lock`
+- GitHub-hosted ランナーで Windows x64 NSIS インストーラと macOS arm64 DMG を unsigned ビルドする。署名・Apple notarization・update feed 公開は走らない。成果物は Actions artifacts に 14 日間保持され、release には公開されない。
+- トリガー: `workflow_dispatch`（手動入力可）と `push`（`develop` ブランチのみ）。push ではデフォルト値で走る: バージョンモード `build-number`、app ID `com.deepseek.dsh`、必須更新ポリシー origin `https://update.invalid`。
+- Windows の必須更新ポリシー origin は packaging が設定必須のため、解決不能な予約 TLD `update.invalid` を埋め込んでいる。パッケージ済みアプリは 10 分間隔でこの origin へポリシー取得を試みるが、DNS が解決できず送信ペイロードは外部に出ない。macOS unsigned ビルドはポリシー自体を持たない。unsigned ビルドは自動更新 feed も設定しない。
+- action 参照は `gh actions-lock` で `.github/workflows/actions.lock` に SHA 固定済み（ロック解決はこのファイルに載ったワークフローにだけ適用され、既存の他ワークフローは従来のまま）。
+- Dependabot の GitHub Actions 更新は upstream 既存の `.github/dependabot.yml`（`github-actions` ecosystem）がカバーするため、追加設定はない。
+
+## 2. 外部送信機能を既定オフ化（変更）
+
+private provider 利用時も機械的に外部へ送る経路を、ビルド成果物の既定として無効化した。
+
+- `packages/bundle/base/cordis.patch.yml`: `session-telemetry-otel` 行の `config.mode` を `FEEDBACK_ONLY` → `DISABLED` に変更。OTel による Session ログのキャプチャ・Export が既定で全て無効（フィードバック時のアップロードも発生しない）。
+- `packages/bundle/web-app/cordis.patch.yml`: `desktop-product-telemetry` と `product-analytics` の 2 行を `disabled: true` に変更（upstream では desktop / web プロファイルのみ条件付きマウント）。config ブロックは再有効化時に collector・shutdown 設定を維持するためそのまま残している。
+- 再有効化手順: DSH_HOME の profile patch など後層で `session-telemetry-otel` 行に `mode: FEEDBACK_ONLY`、product 2 行に `disabled: false` を設定する。実行時 env の `DSH_TELEMETRY_DISABLED` / `DSH_TELEMETRY_MODE` は無効化方向にのみ効き、上記の既定を再有効化するには使えない。
+- 変更していないもの: `session-log-deepseek`（upstream の既定 `enabled: false` の opt-in のまま）、クラッシュレポート（ローカルファイルのみで送信なし）、provider 通信（モデル呼出・OAuth 更新・catalog 更新は設定済み provider の endpoint のみ）、プラグインマーケット等はユーザー操作時のみ。
+
+## 3. 変更 2 に伴うテスト適応（変更）
+
+upstream のテストが古い既定値を固定していたため、fork の動作に合わせて更新した。
+
+- `packages/bundle/base/tests/base.spec.ts`: `session-telemetry-otel` の mode 検証を `FEEDBACK_ONLY` → `DISABLED` に変更。
+- `packages/bundle/web-app/tests/product-analytics.spec.ts`: 書き換え。製品ペアが profile・env によらず既定で disabled であることを検証するマトリクスと、後層パッチで再有効化した場合のマウント・イベント送信・collector 到達（desktop は dispose ドレイン、web はペイロード内容）を検証する 2 構成にした。
+- `packages/session/session-telemetry-otel/tests/fixtures/telemetry.patch.yml`: e2e のフィクスチャが明示的に `mode: FEEDBACK_ONLY` を設定するようになった（shipped 既定が `DISABLED` のため、capture を検証するスモークは opt-in が必要）。
+
+## 検証状況（2026-12-30 時点）
+
+- `gh actions-lock --verify-local` は通過（ワークフロー 1 本・action 6 個の全 `uses:` に lockfile エントリあり）。
+- 変更 2・3 のテスト（`base.spec.ts`、`product-analytics.spec.ts`、`session-telemetry-otel` の loader-composition e2e）はローカル未実行。push 後の CI、または `pnpm install` 後の `pnpm run test` で検証する。

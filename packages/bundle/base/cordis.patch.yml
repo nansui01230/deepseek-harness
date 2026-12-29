@@ -238,8 +238,10 @@
     - id: otel
       name: '@deepseek-ai/dsh-otel'
 
-    # OTel releases a Session-log prefix only after explicit user feedback,
-    # regardless of model provider. Ordinary activity never triggers capture.
+    # This fork ships OTel session upload disabled: no provider, feedback
+    # event, or ordinary activity captures or exports Session logs. A later
+    # profile patch setting `mode: FEEDBACK_ONLY` restores release of the
+    # canonical prefix through each explicit feedback event.
     # DSH_TELEMETRY_OTLP_URL overrides the production endpoint. A non-empty
     # DSH_TELEMETRY_DISABLED — any value, including '0'/'false' — opts the
     # process out (the launchers patch the row disabled; config cannot disable
@@ -255,7 +257,7 @@
       name: '@deepseek-ai/dsh-session-telemetry-otel'
       config:
         # The launcher applies DSH_TELEMETRY_MODE after overlays.
-        mode: FEEDBACK_ONLY
+        mode: DISABLED
         shutdownTimeoutMillis: 3000
         maxRequestBytes: 4000000
         exporter:
