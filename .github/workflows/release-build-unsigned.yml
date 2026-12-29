@@ -22,6 +22,14 @@
 # to an immutable commit SHA by `.github/workflows/actions.lock`
 # (`gh actions-lock`), and the `github-actions` Dependabot ecosystem in
 # `.github/dependabot.yml` keeps those pins current.
+#
+# Two extra jobs build Linux web-server bundles (not desktop installers):
+# `single-exe` runs the repository's own Python SDK runtime builder
+# (`scripts/build-exe-for-python-sdk.ts`) for `node24-linux-x64` and bundles the
+# executable with its required `-rg` sidecar; `node-tarball` deploys the
+# `@deepseek-ai/dsh` production closure and vendors the Node runtime pinned by
+# `scripts/primary-runtime/lock.json`. The `server_bundles` switch selects them;
+# a `develop` push builds both.
 name: Release Build · Unsigned · Desktop
 
 on:
@@ -50,6 +58,12 @@ on:
         description: 'Windows 必須更新ポリシーの HTTPS オリジン (パス不可)。packaging が必須とする値で、到達不能なオリジンの場合アプリ側は unavailable と表示する'
         type: string
         default: https://update.invalid
+        required: true
+      server_bundles:
+        description: 'Linux web サーバー同梱物: single-exe=Node 内蔵単一実行ファイル、node-tarball=私有 Node 同梱の production closure、both=両方、skip= desktop のみ'
+        type: choice
+        options: [both, single-exe, node-tarball, skip]
+        default: both
         required: true
 
 permissions:
@@ -249,4 +263,204 @@ jobs:
           include-hidden-files: true
           path: apps/desktop/.desktop-build/packaging-runs/
           if-no-files-found: warn
+          retention-days: 14
+
+  linux-x64-server-single-exe:
+    name: server bundle / linux-x64 / single-exe
+    if: ${{ (inputs.server_bundles || 'both') != 'skip' && (inputs.server_bundles || 'both') != 'node-tarball' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      # The web profile's frontend assets are part of the executable payload.
+      DSH_BUILD_CLIENT_PROFILE: official
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6.1.0
+        id: pnpm-cache
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-exe-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-exe-
+      - name: Install (immutable)
+        run: pnpm install --frozen-lockfile
+      - uses: actions/cache/save@v6.1.0
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      # pkg fetches its target Node binary once per lockfile generation.
+      - uses: actions/cache/restore@v6.1.0
+        id: pkg-cache
+        with:
+          path: ~/.pkg-cache
+          key: pkg-fetch-node24-linux-x64-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pkg-fetch-node24-linux-x64-
+      - name: Resolve bundle version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Build single-exe runtime
+        # The repository pipeline owns closure verification, `build:artifacts`,
+        # deploy, and `pkg --sea`, matching the upstream Python SDK runtime leg.
+        # It stages node-pty's target prebuild instead of the upstream wheel's
+        # manylinux 2.28 rebuild, so the bundle keeps Node 24's glibc 2.28 floor.
+        run: pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64 --build-artifacts
+      - uses: actions/cache/save@v6.1.0
+        if: steps.pkg-cache.outputs.cache-hit != 'true'
+        with:
+          path: ~/.pkg-cache
+          key: ${{ steps.pkg-cache.outputs.cache-primary-key }}
+      - name: Stage and smoke server bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          exe="dist-exe/deepseek-harness-sdk-runtime-linux-x64"
+          [ -x "$exe" ] || { echo "::error::$exe missing after the single-exe build"; exit 1; }
+          [ -x "$exe-rg" ] || { echo "::error::$exe-rg ripgrep sidecar missing"; exit 1; }
+          "$exe" --help >/dev/null
+          stage="dsh-server-single-exe-linux-x64-$VERSION"
+          mkdir -p "$stage"
+          cp "$exe" "$exe-rg" "$stage/"
+          cp -r dist-exe/linux-x64 "$stage/linux-x64"
+          tar -czf "$stage.tar.gz" "$stage"
+      - name: Retain server bundle
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-x64-server-single-exe-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dsh-server-single-exe-linux-x64-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  linux-x64-server-node-bundle:
+    name: server bundle / linux-x64 / node-tarball
+    if: ${{ (inputs.server_bundles || 'both') != 'skip' && (inputs.server_bundles || 'both') != 'single-exe' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      DSH_BUILD_CLIENT_PROFILE: official
+      DSH_SKIP_CUA_HELPER_BUILD: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+          clean: true
+      - uses: pnpm/action-setup@v6.1.1
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}-${{ github.job }}
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: ${{ env.PRIMARY_NODE_VERSION }}
+          package-manager-cache: false
+      - name: Resolve pnpm store path
+        id: pnpm-store
+        run: echo "path=$(pnpm store path --silent)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v6.1.0
+        id: pnpm-cache
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-srv-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            ${{ runner.os }}-node-${{ env.PRIMARY_NODE_VERSION }}-pnpm-srv-
+      - name: Install (immutable)
+        run: pnpm install --frozen-lockfile
+      - uses: actions/cache/save@v6.1.0
+        if: steps.pnpm-cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ steps.pnpm-store.outputs.path }}
+          key: ${{ steps.pnpm-cache.outputs.cache-primary-key }}
+      - name: Resolve bundle version
+        id: version
+        run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      # Deployment copies each package's files as-is, so the compiled lib/ and
+      # client bundles must exist before the deploy stage.
+      - name: Build package artifacts
+        run: pnpm run build:artifacts
+      - name: Deploy production CLI closure
+        # Same deploy configuration as the Python runtime closure; the pnpmfile
+        # keeps workspace build approvals valid for file:-recorded locals.
+        run: |
+          set -euo pipefail
+          rm -rf stage-server/app
+          pnpm --filter @deepseek-ai/dsh deploy --prod \
+            --config.allow-unused-patches=true \
+            --config.node-linker=hoisted \
+            --config.pnpmfile=scripts/python-runtime-deploy.pnpmfile.mjs \
+            --config.link-workspace-packages=true \
+            --config.hoist-workspace-packages=false \
+            "$PWD/stage-server/app"
+          broken="$(find stage-server/app -xtype l -print -quit)"
+          [ -z "$broken" ] || { echo "::error::broken symlink in deployed closure: $broken"; exit 1; }
+      - name: Stage the pinned Node runtime
+        # The archive name and SHA come from scripts/primary-runtime/lock.json,
+        # the same lock Desktop packaging verifies.
+        run: |
+          set -euo pipefail
+          lock=scripts/primary-runtime/lock.json
+          node_version="$(jq -r '.nodeVersion' "$lock")"
+          node_sha="$(jq -r '.targets["linux-x64"].nodeSha256' "$lock")"
+          archive="node-v${node_version}-linux-x64.tar.gz"
+          curl -fsSLO "https://nodejs.org/dist/v${node_version}/${archive}"
+          echo "${node_sha}  ${archive}" | sha256sum -c -
+          mkdir -p stage-server/node
+          tar -xzf "$archive" -C stage-server/node --strip-components=1
+      - name: Write launcher and manifest
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p stage-server/bin
+          cat > stage-server/bin/dsh <<'EOF'
+          #!/bin/sh
+          # Fork launcher: run the deployed dsh CLI on the bundle-private Node.
+          # The bundle's bin/ joins PATH so confined tools resolve `node` there.
+          ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+          PATH="$ROOT/node/bin:$PATH"
+          export PATH
+          exec "$ROOT/node/bin/node" "$ROOT/app/lib/bin.js" "$@"
+          EOF
+          chmod 755 stage-server/bin/dsh
+          jq -c --arg dsh "$VERSION" --arg node "$(jq -r '.nodeVersion' scripts/primary-runtime/lock.json)" \
+            '{dsh: $dsh, node: $node}' > stage-server/versions.json
+      - name: Smoke launcher
+        # Web startup needs credentials, so the smoke only proves the CLI and
+        # the web profile's flag surface boot on the bundled runtime.
+        run: |
+          stage-server/bin/dsh --help >/dev/null
+          stage-server/bin/dsh web --help >/dev/null
+      - name: Pack bundle
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          mv stage-server "dsh-server-node-bundle-linux-x64-$VERSION"
+          tar -czf "dsh-server-node-bundle-linux-x64-$VERSION.tar.gz" "dsh-server-node-bundle-linux-x64-$VERSION"
+      - name: Retain server bundle
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: linux-x64-server-node-bundle-${{ steps.version.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: dsh-server-node-bundle-linux-x64-${{ steps.version.outputs.version }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
           retention-days: 14

@@ -28,7 +28,27 @@ upstream のテストが古い既定値を固定していたため、fork の動
 - `packages/bundle/web-app/tests/product-analytics.spec.ts`: 書き換え。製品ペアが profile・env によらず既定で disabled であることを検証するマトリクスと、後層パッチで再有効化した場合のマウント・イベント送信・collector 到達（desktop は dispose ドレイン、web はペイロード内容）を検証する 2 構成にした。
 - `packages/session/session-telemetry-otel/tests/fixtures/telemetry.patch.yml`: e2e のフィクスチャが明示的に `mode: FEEDBACK_ONLY` を設定するようになった（shipped 既定が `DISABLED` のため、capture を検証するスモークは opt-in が必要）。
 
+## 4. Linux web サーバー同梱物ジョブ（変更）
+
+`.github/workflows/release-build-unsigned.yml` に Linux web サーバー向けの同梱物を 2 本作るジョブを追加し、`workflow_dispatch` へ `server_bundles` 選択 input（`both` / `single-exe` / `node-tarball` / `skip`、既定 `both`）を加えた。`develop` push では既定値のまま両方が走る。追加した `uses:` は同ファイル既存のロック済み action だけで、新 action は加えていない。
+
+### single-exe（upstream の Python SDK ランタイム構築の再利用）
+
+- `ubuntu-latest` で `pnpm exec tsx scripts/build-exe-for-python-sdk.ts --targets=node24-linux-x64 --build-artifacts` を実行する。upstream `build-exe-for-python-sdk.yml` の linux-x64 レグと同呼び出しで、`DSH_BUILD_CLIENT_PROFILE=official` も同一。closure 検証・`build:artifacts`・deploy・`pkg --sea` はスクリプト側が持つ。
+- 成果物は `dist-exe/deepseek-harness-sdk-runtime-linux-x64`、必須サイドカーの `-rg`（ripgrep）、Python ブートストラップ用の任意ダウンロードマニフェスト `dist-exe/linux-x64/downloads.json` を tar.gz に固め、Actions artifact `linux-x64-server-single-exe-<version>-<run id>-<attempt>` に保持する。`<version>` はルートの product version。
+- サーバー運用: システム Node 不要。exe と `-rg` を同一ディレクトリに置き `DSH_HOME=<dir> ./deepseek-harness-sdk-runtime-linux-x64 web --host <具体アドレス>` で GUI を提供する。単独利用では `downloads.json` を無視してよい。
+- upstream の wheel は node-pty を manylinux 2.28 コンテナで再ビルドするが、本ジョブは行わず node-pty のターゲット prebuild を使う。host 要件は glibc 2.28 以上（Node 24 公式バイナリと同じ床）。
+- exe のプラグイン集合は閉じている: プラグインマーケットや profile の `node_modules` への bare specifier 導入は exe から効かない。外部 cordis.yml からの相対パスプラグインは有効。プラグイン導入が必要なら node-tarball 側を使う。
+
+### node-tarball（私有 Node 同梱の production closure）
+
+- `pnpm run build:artifacts` 後、`pnpm --filter @deepseek-ai/dsh deploy --prod` で `@deepseek-ai/dsh` の production closure を物性化する。deploy 設定は upstream の python closure と同一（`node-linker=hoisted`、`scripts/python-runtime-deploy.pnpmfile.mjs` 再利用）で、展開ツリーの壊れた symlink を検査する。
+- Node ランタイムは `scripts/primary-runtime/lock.json` 固定の `node-v<nodeVersion>-linux-x64.tar.gz` を sha256 検証後に展開して同梱する。レイアウトは `bin/dsh`（私有 `node/bin/node` で `app/lib/bin.js` を起動するランチャー。バンドル内 `node/bin` を PATH 先頭に置く）、`app/`、`node/`、`versions.json`。artifact 名は `linux-x64-server-node-bundle-<version>-<run id>-<attempt>`。
+- サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>` を実行する。システム Node には触れない。プラグイン導入など npm route の機能はそのまま残るが、pnpm は同梱しない。プラグイン導入を使うならサーバー側で pnpm を用意する。
+- CI のスモークは `dsh --help` と `dsh web --help` のみ。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。
+
 ## 検証状況（2026-12-30 時点）
 
 - `gh actions-lock --verify-local` は通過（ワークフロー 1 本・action 6 個の全 `uses:` に lockfile エントリあり）。
 - 変更 2・3 のテスト（`base.spec.ts`、`product-analytics.spec.ts`、`session-telemetry-otel` の loader-composition e2e）はローカル未実行。push 後の CI、または `pnpm install` 後の `pnpm run test` で検証する。
+- 変更 4 の 2 ジョブはローカル未実行。YAML パース、job 条件、launcher スクリプトの整形は静的に確認済み。実際のビルドは `develop` push または `workflow_dispatch`（`server_bundles` 選択）で検証する。
