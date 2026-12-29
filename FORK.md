@@ -44,14 +44,15 @@ upstream のテストが古い既定値を固定していたため、fork の動
 
 - `pnpm run build:artifacts` 後、`pnpm --filter @deepseek-ai/dsh deploy --prod` で `@deepseek-ai/dsh` の production closure を物性化する。deploy 設定は upstream の python closure と同一（`node-linker=hoisted`、`scripts/python-runtime-deploy.pnpmfile.mjs` 再利用）で、展開ツリーの壊れた symlink を検査する。
 - Node ランタイムは `scripts/primary-runtime/lock.json` 固定の `node-v<nodeVersion>-linux-x64.tar.gz` を sha256 検証後に展開して同梱する。レイアウトは `bin/dsh`（私有 `node/bin/node` で `app/lib/bin.js` を起動するランチャー。バンドル内 `node/bin` を PATH 先頭に置く）、`app/`、`node/`、`versions.json`。artifact 名は `linux-x64-server-node-bundle-<version>-<run id>-<attempt>`。
-- サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>` を実行する。システム Node には触れない。プラグイン導入など npm route の機能はそのまま残るが、pnpm は同梱しない。プラグイン導入を使うならサーバー側で pnpm を用意する。
-- CI のスモークは `dsh --help` と `dsh web --help` のみ。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。
+- pnpm も同梱する。版本はルート `package.json` の `packageManager`（CI と同じ固定値）から取り、npm tarball を `npm pack` で取得して sha256 を `versions.json` に記録する。`bin/pnpm` shim は bundle 私有 node で tarball の宣言 bin を起動し、`bin/dsh` ランチャーは bundle の `bin/` と `node/bin` を PATH 先頭に置くため、plugin-manager の PATH 解決（`pnpmCommand` 既定 `pnpm`）が bundle の pnpm に落ちる。
+- サーバー運用: 解凍して `bin/dsh web --host <具体アドレス>` を実行する。システム Node には触れない。プラグイン導入など npm route の機能は pnpm 同梱によりそのまま使える。
+- CI のスモークは `dsh --help`、`dsh web --help`、`bin/pnpm --version`（私有 node で pnpm が起動すること）まで。web の起動には認証情報が必要なため、CI ではリッスンを起動しない。
 
 ### container image（GHCR）
 
 - 追加ファイル: `deploy/container/Dockerfile`、`deploy/container/entrypoint.sh`。node-tarball と同じジョブ内で bundle から `docker build` し、`docker push` する（新 action は追加せず job レベルの `packages: write` と `GITHUB_TOKEN` を使う）。image は node-tarball route に付随するため、`server_bundles` が `single-exe` / `skip` のとき image は作られない。
 - image 名は `ghcr.io/<repository owner の小文字化>/dsh-web-server`。tag は `<product version>-<commit 短縮>` を常に、`latest` を `develop` push のときだけ付与する。boolean input `push_container`（既定 true）を false にするとビルドのみで push しない。
-- 土台は debian bookworm-slim に bubblewrap・git・ca-certificates・curl を入れたもので、Node は image tag ではなく bundle 内の私有ランタイムを使う（Node 版本的单一源は lock.json のまま）。非 root user `dsh`、`DSH_HOME=/home/dsh/.dsh`、作業ディレクトリ `/workspace`、EXPOSE 3080。
+- 土台は debian bookworm-slim に bubblewrap・git・ca-certificates・curl を入れたもので、Node と pnpm は image tag ではなく bundle 内の私有ランタイムを使う（版本の単一ソースは lock.json と `packageManager`）。`/usr/local/bin` に `dsh` と `pnpm` の symlink を置く。非 root user `dsh`、`DSH_HOME=/home/dsh/.dsh`、作業ディレクトリ `/workspace`、EXPOSE 3080。
 - entrypoint は既定で container 自身のアドレスへ bind する（`dsh web` は wildcard bind を拒否するため。docker -p のフォワードは container IP へ届く）。`DSH_WEB_HOST` / `DSH_WEB_PORT` で上書き、追加引数は `dsh web` へそのまま渡る（`--trusted-host`、`--public-url`、TLS ペアなど）。
 - container 内の sandbox 強制は host の namespace・seccomp 方針依存（必要なら `--security-opt seccomp=unconfined` 等）。未強制でも confined なコマンドだけが `SANDBOX_UNAVAILABLE` で fail closed し、サーバー自体は動作する。
 

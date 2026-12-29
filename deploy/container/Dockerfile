@@ -1,6 +1,7 @@
 # dsh web サーバー image（fork 専用の成果物）。ビルド context は
-# node-bundle ジョブのステージングで、bundle/（bin/ app/ node/ versions.json）
-# と entrypoint.sh を含む。Node は image tag ではなく bundle 内の私有ランタイム。
+# node-bundle ジョブのステージングで、bundle/（bin/ app/ node/ pnpm/
+# versions.json）と entrypoint.sh を含む。Node と pnpm は image tag ではなく
+# bundle 内の私有ランタイム（版本の単一ソースは lock.json と packageManager）。
 FROM debian:bookworm-slim
 
 # bubblewrap は dsh-sandbox-local の Linux sandbox runner。container 内の
@@ -15,6 +16,7 @@ RUN apt-get update \
 COPY bundle/ /opt/dsh/
 COPY entrypoint.sh /usr/local/bin/dsh-web
 RUN ln -s /opt/dsh/bin/dsh /usr/local/bin/dsh \
+  && ln -s /opt/dsh/bin/pnpm /usr/local/bin/pnpm \
   && chmod 755 /usr/local/bin/dsh-web
 
 RUN useradd --create-home --uid 1000 dsh \

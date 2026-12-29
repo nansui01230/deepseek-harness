@@ -425,42 +425,72 @@ jobs:
           broken="$(find stage-server/app -xtype l -print -quit)"
           [ -z "$broken" ] || { echo "::error::broken symlink in deployed closure: $broken"; exit 1; }
       - name: Stage the pinned Node runtime
+        id: node-runtime
         # The archive name and SHA come from scripts/primary-runtime/lock.json,
         # the same lock Desktop packaging verifies.
         run: |
           set -euo pipefail
           lock=scripts/primary-runtime/lock.json
           node_version="$(jq -r '.nodeVersion' "$lock")"
+          echo "version=$node_version" >> "$GITHUB_OUTPUT"
           node_sha="$(jq -r '.targets["linux-x64"].nodeSha256' "$lock")"
           archive="node-v${node_version}-linux-x64.tar.gz"
           curl -fsSLO "https://nodejs.org/dist/v${node_version}/${archive}"
           echo "${node_sha}  ${archive}" | sha256sum -c -
           mkdir -p stage-server/node
           tar -xzf "$archive" -C stage-server/node --strip-components=1
+      - name: Stage pinned pnpm
+        id: pnpm-pin
+        # Plugin installation resolves pnpm through PATH, so the bundle ships
+        # the same pnpm the repository pins through `packageManager`.
+        run: |
+          set -euo pipefail
+          pm="$(node -p "require('./package.json').packageManager")"
+          pnpm_version="${pm#pnpm@}"
+          pnpm_version="${pnpm_version%%+*}"
+          tarball="$(npm pack "pnpm@${pnpm_version}" 2>/dev/null | tail -n 1)"
+          tar -xzf "$tarball"
+          mv package stage-server/pnpm
+          pnpm_entry="$(jq -r 'if (.bin|type)=="object" then .bin.pnpm else .bin end' stage-server/pnpm/package.json | sed 's|^\./||')"
+          [ -f "stage-server/pnpm/$pnpm_entry" ] || { echo "::error::pnpm bin entry $pnpm_entry missing from the tarball"; exit 1; }
+          echo "version=$pnpm_version" >> "$GITHUB_OUTPUT"
+          echo "sha256=$(sha256sum "$tarball" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "entry=$pnpm_entry" >> "$GITHUB_OUTPUT"
       - name: Write launcher and manifest
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          NODE_VERSION: ${{ steps.node-runtime.outputs.version }}
+          PNPM_VERSION: ${{ steps.pnpm-pin.outputs.version }}
+          PNPM_SHA256: ${{ steps.pnpm-pin.outputs.sha256 }}
+          PNPM_ENTRY: ${{ steps.pnpm-pin.outputs.entry }}
         run: |
           set -euo pipefail
           mkdir -p stage-server/bin
           cat > stage-server/bin/dsh <<'EOF'
           #!/bin/sh
           # Fork launcher: run the deployed dsh CLI on the bundle-private Node.
-          # The bundle's bin/ joins PATH so confined tools resolve `node` there.
+          # The bundle's bin/ and node/bin join PATH so plugin-manager finds
+          # the bundled pnpm and confined tools resolve `node` from the bundle.
           ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-          PATH="$ROOT/node/bin:$PATH"
+          PATH="$ROOT/bin:$ROOT/node/bin:$PATH"
           export PATH
           exec "$ROOT/node/bin/node" "$ROOT/app/lib/bin.js" "$@"
           EOF
           chmod 755 stage-server/bin/dsh
-          jq -c --arg dsh "$VERSION" --arg node "$(jq -r '.nodeVersion' scripts/primary-runtime/lock.json)" \
-            '{dsh: $dsh, node: $node}' > stage-server/versions.json
+          printf '%s\n' '#!/bin/sh' \
+            'ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)' \
+            "exec \"\$ROOT/node/bin/node\" \"\$ROOT/pnpm/$PNPM_ENTRY\" \"\$@\"" \
+            > stage-server/bin/pnpm
+          chmod 755 stage-server/bin/pnpm
+          jq -c --arg dsh "$VERSION" --arg node "$NODE_VERSION" --arg pnpm "$PNPM_VERSION" --arg pnpm_sha "$PNPM_SHA256" \
+            '{dsh: $dsh, node: $node, pnpm: {version: $pnpm, tarballSha256: $pnpm_sha}}' > stage-server/versions.json
       - name: Smoke launcher
         # Web startup needs credentials, so the smoke only proves the CLI and
         # the web profile's flag surface boot on the bundled runtime.
         run: |
           stage-server/bin/dsh --help >/dev/null
           stage-server/bin/dsh web --help >/dev/null
+          stage-server/bin/pnpm --version >/dev/null
       - name: Pack bundle
         env:
           VERSION: ${{ steps.version.outputs.version }}
