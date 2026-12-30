@@ -16,8 +16,10 @@
 # See `apps/desktop/packaging/README.md#unsigned-windows-test-installer` and
 # `#local-macos-dmg-without-release-signing`.
 #
-# A push to `develop` builds only the web-server bundles (the Linux pair plus
-# the container image). The desktop installers need `build_desktop: true` from a
+# A push to `develop` builds only the web-server bundles: `single-exe` and
+# `node-tarball` for linux-x64, win-x64, and mac-arm64, plus the container
+# image from the Linux node-tarball bundle. The desktop installers need
+# `build_desktop: true` from a
 # manual dispatch, which then uses the defaults below: build-number versioning,
 # app ID `com.deepseek.dsh`, and the unreachable `https://update.invalid`
 # update origin. Every `uses:` ref is pinned to an immutable commit SHA by
@@ -77,7 +79,7 @@ on:
         default: both
         required: true
       server_platforms:
-        description: 'web サーバー同梱物の対象: all=linux+windows+macos、linux/windows/macos=単一。develop push はこの既定値に関係なく linux のみビルドする'
+        description: 'web サーバー同梱物の対象: all=linux+windows+macos、linux/windows/macos=単一。develop push はこの既定値に関係なく all（3 プラットフォーム × 2 ルート）'
         type: choice
         options: [all, linux, windows, macos]
         default: all
@@ -310,7 +312,7 @@ jobs:
         id: plan
         env:
           SERVER_BUNDLES: ${{ inputs.server_bundles || 'both' }}
-          SERVER_PLATFORMS: ${{ inputs.server_platforms || 'linux' }}
+          SERVER_PLATFORMS: ${{ inputs.server_platforms || 'all' }}
         run: |
           set -euo pipefail
           single='[]'
