@@ -411,6 +411,19 @@ jobs:
       - name: Resolve bundle version
         id: version
         run: echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
+      - name: Build Landlock launcher
+        if: matrix.os == 'linux'
+        # The Linux single-exe carrier packages the static Landlock launcher
+        # beside the executable; like the upstream Python wheel leg, it must be
+        # compiled with musl-gcc before build-exe-for-python-sdk.ts stages it.
+        run: |
+          set -euo pipefail
+          if ! command -v musl-gcc >/dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n apt-get install -yq musl-tools
+          fi
+          pnpm --dir native/system run build:native
+          test -x "native/system/packages/${{ matrix.platform_id }}/bin/landlock-run"
       - name: Build single-exe runtime
         # The repository pipeline owns closure verification, `build:artifacts`,
         # deploy, and `pkg --sea`, matching the upstream Python SDK runtime leg.
