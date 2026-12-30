@@ -675,8 +675,14 @@ jobs:
           PLATFORM: ${{ matrix.platform_id }}
         run: |
           set -euo pipefail
-          mv stage-server "dsh-server-node-bundle-$PLATFORM-$VERSION"
-          tar -czf "dsh-server-node-bundle-$PLATFORM-$VERSION.tar.gz" "dsh-server-node-bundle-$PLATFORM-$VERSION"
+          stage="dsh-server-node-bundle-$PLATFORM-$VERSION"
+          if ! mv stage-server "$stage" 2>/dev/null; then
+            # Windows renames race open handles from the native build; a
+            # read-only copy yields the same tree for tar and the image leg.
+            sleep 5
+            cp -r stage-server "$stage"
+          fi
+          tar -czf "$stage.tar.gz" "$stage"
       - name: Stage image context
         if: matrix.os == 'linux'
         env:
