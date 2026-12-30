@@ -15,6 +15,9 @@ packages:
   # Deploy root of the single-exe build: a pure dependency manifest whose
   # closure is what the exe bundles and what the Python runtime distributes.
   - python/sdk-runtime
+  # Fork-private deploy root of the web-server node bundles: the same kind of
+  # dependency-only manifest, closed over every workspace peer (FORK.md 変更 6).
+  - deploy/server-closure
 
 overrides:
   'extract-zip>yauzl': '3.4.0'

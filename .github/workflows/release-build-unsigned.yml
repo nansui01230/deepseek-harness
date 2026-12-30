@@ -30,8 +30,10 @@
 # Windows x64, and macOS arm64 on each target's native runner: `single-exe` runs
 # the repository's own Python SDK runtime builder
 # (`scripts/build-exe-for-python-sdk.ts`) and bundles the executable with its
-# required sidecars; `node-tarball` deploys the `@deepseek-ai/dsh` production
-# closure and vendors the Node runtime pinned by
+# required sidecars; `node-tarball` deploys the production closure of the
+# fork-private `dsh-server-closure` deploy root (a dependency-only manifest
+# closed over every workspace peer, verified by
+# `scripts/verify-runtime-closure.ts`), and vendors the Node runtime pinned by
 # `scripts/primary-runtime/lock.json` for that platform. `server_bundles` selects
 # the routes, `server_platforms` selects the platforms, and `build_desktop`
 # toggles the installers (default false, never on push). A `server-plan` job
@@ -521,16 +523,24 @@ jobs:
       # client bundles must exist before the deploy stage.
       - name: Build package artifacts
         run: pnpm run build:artifacts
+      - name: Verify closure manifest
+        # The same static gate the Python single-exe build runs, pointed at the
+        # web-server deploy root: every shipped-preset plugin and every required
+        # workspace peer in the graph must be a direct dependency of the root,
+        # because `pnpm deploy --prod` never auto-installs peers (FORK.md 変更 6).
+        run: pnpm exec tsx scripts/verify-runtime-closure.ts --manifest deploy/server-closure/package.json
       - name: Deploy production CLI closure
-        # Same deploy configuration as the Python runtime closure; the pnpmfile
-        # keeps workspace build approvals valid for file:-recorded locals.
+        # Deploy root is the fork-private dsh-server-closure manifest; the CLI
+        # bin lands at app/node_modules/@deepseek-ai/dsh/lib/bin.js. Same deploy
+        # configuration as the Python runtime closure; the pnpmfile keeps
+        # workspace build approvals valid for file:-recorded locals.
         # The link check is exact on Linux/macOS; pnpm's Windows directory
         # links are junctions that this find does not count, so the check is
         # vacuous there while the launcher smoke still proves the closure.
         run: |
           set -euo pipefail
           rm -rf stage-server/app
-          pnpm --filter @deepseek-ai/dsh deploy --prod \
+          pnpm --filter dsh-server-closure deploy --prod \
             --config.allow-unused-patches=true \
             --config.node-linker=hoisted \
             --config.pnpmfile=scripts/python-runtime-deploy.pnpmfile.mjs \
@@ -596,12 +606,14 @@ jobs:
           cat > stage-server/bin/dsh <<'EOF'
           #!/bin/sh
           # Fork launcher: run the deployed dsh CLI on the bundle-private Node.
-          # The bundle's bin/ and node/bin join PATH so plugin-manager finds
-          # the bundled pnpm and confined tools resolve `node` from the bundle.
+          # The deploy root is the dependency-only dsh-server-closure manifest,
+          # so the CLI bin sits inside the hoisted closure. The bundle's bin/
+          # and node/bin join PATH so plugin-manager finds the bundled pnpm and
+          # confined tools resolve `node` from the bundle.
           ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
           PATH="$ROOT/bin:$ROOT/node/bin:$PATH"
           export PATH
-          exec "$ROOT/node/bin/node" "$ROOT/app/lib/bin.js" "$@"
+          exec "$ROOT/node/bin/node" "$ROOT/app/node_modules/@deepseek-ai/dsh/lib/bin.js" "$@"
           EOF
           chmod 755 stage-server/bin/dsh
           printf '%s\n' '#!/bin/sh' \
@@ -616,7 +628,7 @@ jobs:
               '@echo off' \
               'set "ROOT=%~dp0.."' \
               'set "PATH=%ROOT%\bin;%ROOT%\node;%PATH%"' \
-              '"%ROOT%\node\node.exe" "%ROOT%\app\lib\bin.js" %*' \
+              '"%ROOT%\node\node.exe" "%ROOT%\app\node_modules\@deepseek-ai\dsh\lib\bin.js" %*' \
               'exit /b %ERRORLEVEL%' \
               > stage-server/bin/dsh.cmd
             printf '%s\r\n' \
