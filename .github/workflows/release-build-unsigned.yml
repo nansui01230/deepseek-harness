@@ -549,6 +549,10 @@ jobs:
             "$PWD/stage-server/app"
           broken="$(find stage-server/app -xtype l -print -quit)"
           [ -z "$broken" ] || { echo "::error::broken symlink in deployed closure: $broken"; exit 1; }
+          # The dependency-only deploy root must itself declare the CLI; without
+          # it the hoisted closure has no @deepseek-ai/dsh for the launcher.
+          test -f stage-server/app/node_modules/@deepseek-ai/dsh/lib/bin.js \
+            || { echo "::error::deployed closure has no dsh CLI bin at app/node_modules/@deepseek-ai/dsh/lib/bin.js"; exit 1; }
       - name: Stage the pinned Node runtime
         id: node-runtime
         # The archive name and SHA come from scripts/primary-runtime/lock.json,
